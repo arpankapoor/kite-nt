@@ -15,7 +15,7 @@ use nautilus_common::messages::execution::{
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
 use nautilus_core::time::get_atomic_clock_realtime;
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::execution::failure::CommandFailure;
 use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
@@ -300,7 +300,12 @@ impl KiteExecutionClient {
         });
     }
 
-    fn dispatch_order_cancel(&self, order: OrderAny, venue_order_id: VenueOrderId) {
+    fn dispatch_order_cancel(
+        &self,
+        order: OrderAny,
+        venue_order_id: VenueOrderId,
+        command_id: UUID4,
+    ) {
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
         self.spawn_command("order cancellation", async move {
@@ -328,6 +333,7 @@ impl KiteExecutionClient {
                             Some(venue_order_id),
                             &reason,
                             get_atomic_clock_realtime().get_time_ns(),
+                            Some(command_id),
                         );
                     }
                     CommandFailure::Ambiguous(_) => tracing::warn!(
@@ -488,11 +494,12 @@ impl ExecutionClient for KiteExecutionClient {
                 None,
                 "Kite cancellation requires a venue order ID",
                 get_atomic_clock_realtime().get_time_ns(),
+                Some(cmd.command_id),
             );
             return Ok(());
         };
 
-        self.dispatch_order_cancel(order, venue_order_id);
+        self.dispatch_order_cancel(order, venue_order_id, cmd.command_id);
         Ok(())
     }
 
@@ -514,7 +521,7 @@ impl ExecutionClient for KiteExecutionClient {
                 );
                 continue;
             };
-            self.dispatch_order_cancel(order.cloned(), venue_order_id);
+            self.dispatch_order_cancel(order.cloned(), venue_order_id, cmd.command_id);
         }
         Ok(())
     }
@@ -544,10 +551,11 @@ impl ExecutionClient for KiteExecutionClient {
                     None,
                     "Kite cancellation requires a venue order ID",
                     get_atomic_clock_realtime().get_time_ns(),
+                    Some(cancel.command_id),
                 );
                 continue;
             };
-            self.dispatch_order_cancel(order, venue_order_id);
+            self.dispatch_order_cancel(order, venue_order_id, cancel.command_id);
         }
         Ok(())
     }
@@ -646,6 +654,7 @@ impl ExecutionClient for KiteExecutionClient {
                 None,
                 "Kite modification requires a venue order ID",
                 get_atomic_clock_realtime().get_time_ns(),
+                Some(cmd.command_id),
             );
             return Ok(());
         };
@@ -658,6 +667,7 @@ impl ExecutionClient for KiteExecutionClient {
                     cmd.instrument_id
                 ),
                 get_atomic_clock_realtime().get_time_ns(),
+                Some(cmd.command_id),
             );
             return Ok(());
         };
@@ -669,6 +679,7 @@ impl ExecutionClient for KiteExecutionClient {
                     Some(venue_order_id),
                     &error.to_string(),
                     get_atomic_clock_realtime().get_time_ns(),
+                    Some(cmd.command_id),
                 );
                 return Ok(());
             }
@@ -701,6 +712,7 @@ impl ExecutionClient for KiteExecutionClient {
                             Some(venue_order_id),
                             &reason,
                             get_atomic_clock_realtime().get_time_ns(),
+                            Some(cmd.command_id),
                         );
                     }
                     CommandFailure::Ambiguous(_) => tracing::warn!(

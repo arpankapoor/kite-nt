@@ -29,12 +29,12 @@ hooks = [{ id = "taplo-format" }]
 
 [[repos]]
 repo = "https://github.com/crate-ci/typos"
-rev = "v1.51.1"
+rev = "v1.52.2"
 hooks = [{ id = "typos" }]
 
 [[repos]]
 repo = "https://github.com/DavidAnson/markdownlint-cli2"
-rev = "v0.24.0"
+rev = "v0.24.1"
 hooks = [{ id = "markdownlint-cli2" }]
 
 [[repos]]
@@ -45,7 +45,17 @@ hooks = [{ id = "shellcheck" }]
 [[repos]]
 repo = "https://github.com/scop/pre-commit-shfmt"
 rev = "v3.14.1-1"
-hooks = [{ id = "shfmt", args = ["-i", "2", "-ci", "-sr", "-ln", "bash", "-w"] }]
+hooks = [
+  { id = "shfmt", args = [
+    "-i",
+    "2",
+    "-ci",
+    "-sr",
+    "-ln",
+    "bash",
+    "-w",
+  ] },
+]
 
 [[repos]]
 repo = "https://github.com/FeryET/pre-commit-rust"
