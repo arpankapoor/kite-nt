@@ -25,8 +25,8 @@ use crate::execution::models::{
 use crate::http::consts::{CONTENT_TYPE_HEADER, FORM_CONTENT_TYPE, TIMEOUT_SECONDS};
 use crate::http::error::{KiteException, KiteHttpError};
 use crate::http::models::{
-    KiteCandleInterval, KiteHistoricalCandle, KiteHistoricalCandleData, KiteHolding,
-    KiteInstrumentCsv, KiteLtpQuote, KiteMarketQuote, KiteOhlcQuote, KiteOrderCharges,
+    KiteBasketMargins, KiteCandleInterval, KiteHistoricalCandle, KiteHistoricalCandleData,
+    KiteHolding, KiteInstrumentCsv, KiteLtpQuote, KiteMarketQuote, KiteOhlcQuote, KiteOrderCharges,
     KiteOrderChargesRequest, KiteOrderMargin, KiteOrderMarginRequest, KitePositions,
     KiteUserMargins, KiteUserProfile,
 };
@@ -42,6 +42,7 @@ const OHLC_QUOTES_PATH: &str = "/quote/ohlc";
 const LTP_QUOTES_PATH: &str = "/quote/ltp";
 const ORDER_CHARGES_PATH: &str = "/charges/orders";
 const ORDER_MARGINS_PATH: &str = "/margins/orders";
+const BASKET_MARGINS_PATH: &str = "/margins/basket";
 const ORDERS_PATH: &str = "/orders";
 const TRADES_PATH: &str = "/trades";
 const HOLDINGS_PATH: &str = "/portfolio/holdings";
@@ -313,6 +314,21 @@ impl KiteHttpClient {
         orders: &[KiteOrderMarginRequest],
     ) -> Result<Vec<KiteOrderMargin>, KiteHttpError> {
         self.send_json_request(HttpMethod::POST, ORDER_MARGINS_PATH, orders)
+            .await
+    }
+
+    /// Estimates [basket margins] for orders in their intended submission sequence.
+    ///
+    /// Set `consider_positions` to include the account's existing positions in the estimate.
+    ///
+    /// [basket margins]: https://kite.trade/docs/connect/v3/margins/#basket-margins
+    pub async fn get_basket_margins(
+        &self,
+        orders: &[KiteOrderMarginRequest],
+        consider_positions: bool,
+    ) -> Result<KiteBasketMargins, KiteHttpError> {
+        let path = format!("{BASKET_MARGINS_PATH}?consider_positions={consider_positions}");
+        self.send_json_request(HttpMethod::POST, &path, orders)
             .await
     }
 

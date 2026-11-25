@@ -516,7 +516,7 @@ pub struct KiteOrderMarginRequest {
     pub trigger_price: Decimal,
 }
 
-/// Margin requirement calculated by Kite for an order.
+/// Margin requirement calculated by Kite for an order or basket.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct KiteOrderMargin {
     /// Margin calculation type returned by Kite.
@@ -549,6 +549,20 @@ pub struct KiteOrderMargin {
     pub charges: KiteChargeBreakdown,
     /// Total margin requirement.
     pub total: Decimal,
+}
+
+/// Margin estimate for a basket of proposed orders.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct KiteBasketMargins {
+    /// Margin required to execute the orders.
+    pub initial: KiteOrderMargin,
+    /// Margin after Kite applies spread offsets.
+    #[serde(rename = "final")]
+    pub final_margin: KiteOrderMargin,
+    /// Margin breakdown for each order.
+    pub orders: Vec<KiteOrderMargin>,
+    /// Aggregate charges, which can omit transaction taxes for mixed tax regimes.
+    pub charges: KiteChargeBreakdown,
 }
 
 /// Realised and unrealised P&L included in an order-margin response.
@@ -678,8 +692,8 @@ mod tests {
     use crate::common::consts::VENUE_NSE;
     use crate::http::error::KiteException;
     use crate::http::models::{
-        KiteHistoricalCandleData, KiteHolding, KiteMarketQuote, KiteOrderCharges, KiteOrderMargin,
-        KitePositions, KiteResponse, KiteUserMargins,
+        KiteBasketMargins, KiteHistoricalCandleData, KiteHolding, KiteMarketQuote,
+        KiteOrderCharges, KiteOrderMargin, KitePositions, KiteResponse, KiteUserMargins,
     };
 
     #[test]
@@ -1072,5 +1086,59 @@ mod tests {
         assert_eq!(margin.pnl.realised, dec!(0));
         assert_eq!(margin.charges.total, dec!(1.79255122));
         assert_eq!(margin.total, dec!(1498));
+    }
+
+    #[test]
+    fn deserializes_basket_margins() {
+        let charges = json!({
+            "transaction_tax": 0,
+            "transaction_tax_type": "",
+            "exchange_turnover_charge": 0,
+            "sebi_turnover_charge": 0,
+            "brokerage": 40,
+            "stamp_duty": 0,
+            "gst": { "igst": 0, "cgst": 0, "sgst": 0, "total": 0 },
+            "total": 0
+        });
+        let margin = |symbol: &str, total: Value| {
+            json!({
+                "type": if symbol.is_empty() { "" } else { "equity" },
+                "tradingsymbol": symbol,
+                "exchange": if symbol.is_empty() { "" } else { "NFO" },
+                "span": 0,
+                "exposure": 0,
+                "option_premium": 0,
+                "additional": 0,
+                "bo": 0,
+                "cash": 0,
+                "var": 0,
+                "pnl": { "realised": 0, "unrealised": 0 },
+                "leverage": 0,
+                "charges": charges,
+                "total": total
+            })
+        };
+        let basket: KiteBasketMargins = serde_json::from_value(json!({
+            "initial": margin("", json!(96504.975)),
+            "final": margin("", json!(34786.725)),
+            "orders": [
+                margin("NIFTY23JUL20600CE", json!(95983.725)),
+                margin("NIFTY23JUL20700CE", json!(521.25))
+            ],
+            "charges": charges
+        }))
+        .unwrap();
+
+        assert_eq!(basket.initial.total, dec!(96504.975));
+        assert_eq!(basket.final_margin.total, dec!(34786.725));
+        assert_eq!(
+            basket
+                .orders
+                .iter()
+                .map(|order| order.trading_symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["NIFTY23JUL20600CE", "NIFTY23JUL20700CE"]
+        );
+        assert_eq!(basket.charges.brokerage, dec!(40));
     }
 }
