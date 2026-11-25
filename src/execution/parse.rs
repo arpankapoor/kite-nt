@@ -245,7 +245,7 @@ pub(crate) fn parse_fill_report(
         LiquiditySide::NoLiquiditySide,
         client_order_id,
         None,
-        parse_datetime(trade.exchange_timestamp)?,
+        parse_datetime(trade.fill_timestamp)?,
         ts_init,
         None,
     ))

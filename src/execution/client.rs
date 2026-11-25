@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::cache::Cache;
 use nautilus_common::clients::ExecutionClient;
@@ -21,7 +22,9 @@ use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{OmsType, PositionSide};
-use nautilus_model::identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId};
+use nautilus_model::identifiers::{
+    AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId,
+};
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 use nautilus_model::reports::{FillReport, OrderStatusReport, PositionStatusReport};
@@ -37,8 +40,10 @@ use crate::common::consts::{
 };
 use crate::common::parse::parse_instrument_id;
 use crate::config::KiteExecutionClientConfig;
-use crate::execution::charges::fill_commission;
-use crate::execution::models::{KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety};
+use crate::execution::charges::{KiteChargesError, fill_commission};
+use crate::execution::models::{
+    KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KiteProduct, KiteTradeRecord,
+};
 use crate::execution::parse::{
     parse_account_state, parse_fill_report, parse_holding_status_report, parse_kite_product,
     parse_modify_order_request, parse_order_status_report, parse_order_update_report,
@@ -821,46 +826,18 @@ impl ExecutionClient for KiteExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let mut trades = self.http_client.get_trades().await?;
-        trades.sort_unstable_by_key(|trade| trade.exchange_timestamp);
+        let trades = match cmd.venue_order_id.as_ref() {
+            Some(order_id) => self.http_client.get_order_trades(order_id.as_str()).await?,
+            None => self.http_client.get_trades().await?,
+        };
         let cache = self.core.cache();
-        let mut turnover_by_order = HashMap::<String, Decimal>::new();
-        let mut reports = Vec::with_capacity(trades.len());
-
-        for trade in trades {
-            let instrument =
-                instruments_get(&self.instruments, &trade.exchange, &trade.trading_symbol)?;
-            let venue_order_id = VenueOrderId::new_checked(&trade.order_id)?;
-            let turnover = turnover_by_order.entry(trade.order_id.clone()).or_default();
-            let fill_turnover = trade.average_price * Decimal::from(trade.quantity);
-            let commission = fill_commission(
-                instrument,
-                trade.product,
-                trade.transaction_type,
-                *turnover,
-                fill_turnover,
-            )?;
-            *turnover += fill_turnover;
-            reports.push(parse_fill_report(
-                &trade,
-                instrument,
-                self.core.account_id,
-                cache.client_order_id(&venue_order_id).copied(),
-                commission,
-                cmd.ts_init,
-            )?);
-        }
-
-        reports.retain(|report| {
-            cmd.instrument_id
-                .is_none_or(|instrument_id| report.instrument_id == instrument_id)
-                && cmd
-                    .venue_order_id
-                    .is_none_or(|venue_order_id| report.venue_order_id == venue_order_id)
-                && cmd.start.is_none_or(|start| report.ts_event >= start)
-                && cmd.end.is_none_or(|end| report.ts_event <= end)
-        });
-        Ok(reports)
+        reconcile_fills(
+            trades,
+            &cmd,
+            &self.instruments,
+            self.core.account_id,
+            |order_id| cache.client_order_id(order_id).copied(),
+        )
     }
 
     async fn generate_position_status_reports(
@@ -941,6 +918,103 @@ impl ExecutionClient for KiteExecutionClient {
                     .is_none_or(|instrument_id| report.instrument_id == instrument_id)
             })
             .collect())
+    }
+}
+
+fn reconcile_fills(
+    mut trades: Vec<KiteTradeRecord>,
+    cmd: &GenerateFillReports,
+    instruments: &HashMap<InstrumentId, InstrumentAny>,
+    account_id: AccountId,
+    client_order_id: impl Fn(&VenueOrderId) -> Option<ClientOrderId>,
+) -> anyhow::Result<Vec<FillReport>> {
+    trades.sort_unstable_by_key(|trade| trade.fill_timestamp);
+    let mut turnover_by_order = HashMap::<String, Decimal>::new();
+    let mut reports = Vec::with_capacity(trades.len());
+
+    for trade in trades {
+        // An unrelated trade may fail instrument lookup or fee calculation.
+        if cmd
+            .venue_order_id
+            .is_some_and(|id| id.as_str() != trade.order_id.as_str())
+            || cmd.instrument_id.is_some_and(|id| {
+                id.venue.as_str() != trade.exchange.as_str()
+                    || id.symbol.as_str() != trade.trading_symbol.as_str()
+            })
+        {
+            continue;
+        }
+
+        // Kite includes trades placed outside Nautilus, such as manual MTF orders.
+        // One of those trades should not hide supported fills in an account-wide report.
+        if let Err(error) = validate_fill_scope(&trade) {
+            if cmd.instrument_id.is_some() || cmd.venue_order_id.is_some() {
+                // An empty report would hide why the requested fill is missing.
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot reconcile Kite trade {} for order {}",
+                        trade.trade_id, trade.order_id
+                    )
+                });
+            }
+            tracing::warn!(
+                %error,
+                exchange = %trade.exchange,
+                symbol = %trade.trading_symbol,
+                product = ?trade.product,
+                order_id = %trade.order_id,
+                trade_id = %trade.trade_id,
+                "Skipping unsupported Kite trade during account-wide fill reconciliation"
+            );
+            continue;
+        }
+
+        let instrument = instruments_get(instruments, &trade.exchange, &trade.trading_symbol)?;
+        let venue_order_id = VenueOrderId::new_checked(&trade.order_id)?;
+        let turnover = turnover_by_order.entry(trade.order_id.clone()).or_default();
+        let fill_turnover = trade.average_price * Decimal::from(trade.quantity);
+        let commission = fill_commission(
+            instrument,
+            trade.product,
+            trade.transaction_type,
+            *turnover,
+            fill_turnover,
+        )?;
+        *turnover += fill_turnover;
+        reports.push(parse_fill_report(
+            &trade,
+            instrument,
+            account_id,
+            client_order_id(&venue_order_id),
+            commission,
+            cmd.ts_init,
+        )?);
+    }
+
+    // Earlier fills still contribute turnover for commissions within the requested window.
+    reports.retain(|report| {
+        cmd.start.is_none_or(|start| report.ts_event >= start)
+            && cmd.end.is_none_or(|end| report.ts_event <= end)
+    });
+    Ok(reports)
+}
+
+fn validate_fill_scope(trade: &KiteTradeRecord) -> Result<(), KiteChargesError> {
+    // Check venue and product before lookup because unsupported instruments may be unloaded.
+    let supported = match trade.exchange.as_str() {
+        VENUE_NSE | VENUE_BSE => matches!(
+            trade.product,
+            KiteProduct::CashAndCarry | KiteProduct::Intraday
+        ),
+        VENUE_NFO | VENUE_BFO => {
+            matches!(trade.product, KiteProduct::Intraday | KiteProduct::Normal)
+        }
+        _ => return Err(KiteChargesError::UnsupportedInstrument),
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(KiteChargesError::UnsupportedProduct(trade.product))
     }
 }
 
@@ -1071,7 +1145,7 @@ async fn process_order_update(
             return;
         }
     };
-    trades.sort_unstable_by_key(|trade| trade.exchange_timestamp);
+    trades.sort_unstable_by_key(|trade| trade.fill_timestamp);
 
     let mut turnover = Decimal::ZERO;
     let mut fills = Vec::with_capacity(trades.len());
@@ -1170,4 +1244,90 @@ fn instruments_get<'a>(
     instruments
         .get(&instrument_id)
         .ok_or_else(|| anyhow::anyhow!("instrument not loaded: {instrument_id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nautilus_common::messages::execution::GenerateFillReports;
+    use nautilus_core::{Params, UUID4, UnixNanos};
+    use nautilus_model::instruments::InstrumentAny;
+    use nautilus_model::instruments::stubs::option_contract_appl;
+    use nautilus_model::types::Currency;
+    use rust_decimal::dec;
+    use serde_json::json;
+
+    use super::reconcile_fills;
+    use crate::execution::models::{KiteProduct, KiteTradeRecord, KiteTransactionType};
+
+    #[test]
+    fn reconciles_supported_fills_in_a_mixed_account() {
+        let mut option = option_contract_appl();
+        option.id = "INFY26DEC1500CE.NFO".into();
+        option.raw_symbol = option.id.symbol;
+        option.currency = Currency::INR();
+        option.info = Some(Params::new(
+            [("instrument_token".to_owned(), json!(42))].into(),
+        ));
+        let instruments = HashMap::from([(option.id, InstrumentAny::OptionContract(option))]);
+
+        let order_time = "2026-11-25T10:00:00"
+            .parse::<jiff::civil::DateTime>()
+            .unwrap();
+        let nfo = KiteTradeRecord {
+            trade_id: "3".into(),
+            order_id: "3".into(),
+            exchange_order_id: None,
+            trading_symbol: "INFY26DEC1500CE".into(),
+            exchange: "NFO".into(),
+            instrument_token: 42,
+            transaction_type: KiteTransactionType::Sell,
+            product: KiteProduct::Normal,
+            average_price: dec!(100),
+            quantity: 75,
+            fill_timestamp: "2026-11-25T10:15:00".parse().unwrap(),
+            order_timestamp: order_time.time(),
+            exchange_timestamp: order_time,
+        };
+        let mtf = KiteTradeRecord {
+            trade_id: "1".into(),
+            order_id: "1".into(),
+            exchange: "NSE".into(),
+            trading_symbol: "INFY".into(),
+            product: KiteProduct::MarginTradingFacility,
+            ..nfo.clone()
+        };
+        let mcx = KiteTradeRecord {
+            trade_id: "2".into(),
+            order_id: "2".into(),
+            exchange: "MCX".into(),
+            trading_symbol: "GOLDPETAL26DECFUT".into(),
+            ..nfo.clone()
+        };
+        let mut cmd =
+            GenerateFillReports::new(UUID4::new(), 1.into(), None, None, None, None, None, None);
+        let timestamp = |value: &str| UnixNanos::from(value.parse::<jiff::Timestamp>().unwrap());
+        cmd.start = Some(timestamp("2026-11-25T10:10:00+05:30"));
+        let account_id = "KITE-001".into();
+
+        let reports = reconcile_fills(
+            vec![mtf.clone(), mcx, nfo],
+            &cmd,
+            &instruments,
+            account_id,
+            |_| None,
+        )
+        .unwrap();
+        let [report] = reports.as_slice() else {
+            panic!("expected one supported fill, got {}", reports.len());
+        };
+        assert_eq!(report.trade_id.as_str(), "3");
+        assert_eq!(report.ts_event, timestamp("2026-11-25T10:15:00+05:30"));
+
+        cmd.venue_order_id = Some("1".into());
+        let error =
+            reconcile_fills(vec![mtf], &cmd, &instruments, account_id, |_| None).unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported Kite product MarginTradingFacility"));
+    }
 }
