@@ -10,13 +10,17 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use thiserror::Error;
 
 use crate::common::consts::{
-    INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE,
+    INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX,
+    VENUE_NCO, VENUE_NFO, VENUE_NSE,
 };
 use crate::http::client::KiteHttpClient;
 use crate::http::error::KiteHttpError;
 use crate::http::models::{KiteInstrument, KiteInstrumentCsv};
 use crate::http::parse::parse_instruments_csv;
 
+// Kite lists a derivative's underlying in its `name` field, which can differ from the
+// index's `tradingsymbol`. For example, BFO contracts named SENSEX50 track SNSX50.BSE.
+// Each row is (index venue, derivative name, index trading symbol).
 pub(crate) const INDEX_DERIVATIVE_ALIASES: &[(&str, &str, &str)] = &[
     (VENUE_NSE, "NIFTY", "NIFTY 50"),
     (VENUE_NSE, "BANKNIFTY", "NIFTY BANK"),
@@ -24,7 +28,8 @@ pub(crate) const INDEX_DERIVATIVE_ALIASES: &[(&str, &str, &str)] = &[
     (VENUE_NSE, "MIDCPNIFTY", "NIFTY MID SELECT"),
     (VENUE_NSE, "NIFTYNXT50", "NIFTY NEXT 50"),
     (VENUE_NSE, "NIFTYFPI", "NIFTY FPI 150"),
-    (VENUE_BSE, "SENSEX50", "SENSEX"),
+    (VENUE_BSE, "SENSEX50", "SNSX50"),
+    (VENUE_BSE, "FOCIT", "BSE FOCUSED IT"),
 ];
 
 /// Predicate applied to each raw instrument-master record before conversion.
@@ -109,9 +114,9 @@ pub fn underlying_venue(derivative_venue: &str) -> Option<&'static str> {
     match derivative_venue {
         VENUE_NFO => Some(VENUE_NSE),
         VENUE_BFO => Some(VENUE_BSE),
-        "CDS" => Some("CDS"),
-        "MCX" => Some("MCX"),
-        "NCO" => Some("NCO"),
+        VENUE_CDS => Some(VENUE_CDS),
+        VENUE_MCX => Some(VENUE_MCX),
+        VENUE_NCO => Some(VENUE_NCO),
         _ => None,
     }
 }

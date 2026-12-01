@@ -6,14 +6,20 @@ use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
 use nautilus_core::params::Params;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::data::{Bar, BarType};
-use nautilus_model::enums::{AssetClass, BarAggregation, OptionKind, PriceType};
+use nautilus_model::enums::{
+    AssetClass, BarAggregation, ExerciseStyle, OptionKind, OptionPremiumStyle, PriceType,
+    SettlementType,
+};
 use nautilus_model::instruments::{
     Equity, FuturesContract, IndexInstrument, Instrument, InstrumentAny, OptionContract,
 };
 use nautilus_model::types::{Currency, Price, Quantity};
 use rust_decimal::{Decimal, dec};
 
-use crate::common::consts::{INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BSE};
+use crate::common::consts::{
+    INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO,
+    VENUE_NSE,
+};
 use crate::common::parse::{instrument_price, instrument_quantity, parse_instrument_id};
 use crate::data_types::{KiteHistoricalData, KiteHistoricalOpenInterest, supports_open_interest};
 use crate::http::models::{
@@ -23,8 +29,6 @@ use crate::instruments::{INDEX_DERIVATIVE_ALIASES, KiteInstrumentFilter, underly
 
 const INDICES_SEGMENT: &str = "INDICES";
 const KITE_PRICE_PRECISION: u8 = 2;
-
-const KNOWN_INDEX_FUTURE_UNDERLYINGS: &[(&str, &str)] = &[(VENUE_BSE, "FOCIT")];
 
 /// Parses a Kite instrument-master CSV and optionally retains matching records.
 pub fn parse_instruments_csv(
@@ -210,11 +214,6 @@ impl DerivativeClassificationContext {
                 ));
             }
         }
-
-        for &(underlying_venue, future_underlying) in KNOWN_INDEX_FUTURE_UNDERLYINGS {
-            self.index_underlyings
-                .insert((underlying_venue.to_owned(), future_underlying.to_owned()));
-        }
     }
 
     fn derivative_asset_class(&self, instrument: &KiteInstrument) -> CorrectnessResult<AssetClass> {
@@ -243,7 +242,7 @@ impl DerivativeClassificationContext {
         if self.index_underlyings.contains(&key) {
             return Ok(AssetClass::Index);
         }
-        if instrument.exchange == "CDS" {
+        if instrument.exchange == VENUE_CDS {
             if parse_currency_pair(underlying).is_some() {
                 return Ok(AssetClass::FX);
             }
@@ -255,7 +254,7 @@ impl DerivativeClassificationContext {
                 message: format!("could not classify CDS derivative underlying {underlying}"),
             });
         }
-        if matches!(instrument.exchange.as_str(), "MCX" | "NCO") {
+        if matches!(instrument.exchange.as_str(), VENUE_MCX | VENUE_NCO) {
             return Ok(AssetClass::Commodity);
         }
         if self.equity_underlyings.contains(&key) {
@@ -414,15 +413,54 @@ fn parse_option_instrument(
     let currency = derivative_currency(asset_class, underlying)?;
     let expiration_ns = derivative_expiration_ns(expiry)?;
 
+    let market = (underlying_venue(&instrument.exchange), asset_class);
+    let (underlying_instrument_id, settlement_type) = match market {
+        (Some(cash_venue @ (VENUE_NSE | VENUE_BSE)), AssetClass::Index) => {
+            let symbol = INDEX_DERIVATIVE_ALIASES
+                .iter()
+                .find_map(|&(venue, root, symbol)| {
+                    (venue == cash_venue && root == underlying).then_some(symbol)
+                })
+                .unwrap_or(underlying);
+            let underlying_id = context
+                .index_underlyings
+                .contains(&(cash_venue.to_owned(), symbol.to_owned()))
+                .then(|| parse_instrument_id(cash_venue, symbol))
+                .transpose()?;
+            (underlying_id, Some(SettlementType::Cash))
+        }
+        (Some(cash_venue @ (VENUE_NSE | VENUE_BSE)), AssetClass::Equity) => (
+            Some(parse_instrument_id(cash_venue, underlying)?),
+            Some(SettlementType::Physical),
+        ),
+        (Some(VENUE_CDS), AssetClass::FX) => (None, Some(SettlementType::Cash)),
+        _ => (None, None),
+    };
+
+    let (premium_style, exercise_style) = match market {
+        (Some(VENUE_NSE | VENUE_BSE), AssetClass::Index | AssetClass::Equity)
+        | (Some(VENUE_CDS), AssetClass::FX) => (
+            Some(OptionPremiumStyle::Upfront),
+            Some(ExerciseStyle::European),
+        ),
+        _ => (None, None),
+    };
+
     OptionContract::build_checked(
         instrument_id,
         raw_symbol,
         asset_class,
         None,
         underlying.into(),
+        underlying_instrument_id,
         option_kind,
         strike_price,
         currency,
+        currency,
+        Currency::INR(),
+        premium_style,
+        exercise_style,
+        settlement_type,
         UnixNanos::default(),
         expiration_ns,
         price_increment.precision,
@@ -572,13 +610,17 @@ mod tests {
     use jiff::civil::Date;
     use nautilus_model::data::BarType;
     use nautilus_model::data::bar::BAR_SPEC_1_MINUTE_LAST;
-    use nautilus_model::enums::{AggregationSource, AssetClass, OptionKind};
+    use nautilus_model::enums::{
+        AggregationSource, AssetClass, ExerciseStyle, OptionKind, SettlementType,
+    };
     use nautilus_model::instruments::stubs::futures_contract_es;
     use nautilus_model::instruments::{Instrument, InstrumentAny};
     use nautilus_model::types::{Currency, Price, Quantity};
     use rust_decimal::{Decimal, dec};
 
-    use crate::common::consts::{VENUE_BSE, VENUE_NSE};
+    use crate::common::consts::{
+        VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO, VENUE_NFO, VENUE_NSE,
+    };
     use crate::http::models::{
         KiteHistoricalCandle, KiteInstrument, KiteInstrumentCsv, KiteInstrumentType,
     };
@@ -678,8 +720,15 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                 KiteInstrumentType::Equity,
             ),
             instrument(
-                "SENSEX",
-                Some("SENSEX"),
+                "SNSX50",
+                Some("BSE INDEX SNSX50"),
+                "INDICES",
+                VENUE_BSE,
+                KiteInstrumentType::Equity,
+            ),
+            instrument(
+                "BSE FOCUSED IT",
+                Some("BSE INDEX BSE FOCUSED IT"),
                 "INDICES",
                 VENUE_BSE,
                 KiteInstrumentType::Equity,
@@ -699,7 +748,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "INFY26JULFUT",
                     Some("INFY"),
                     "NFO-FUT",
-                    "NFO",
+                    VENUE_NFO,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -711,7 +760,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "NIFTY26JULFUT",
                     Some("NIFTY"),
                     "NFO-FUT",
-                    "NFO",
+                    VENUE_NFO,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -723,7 +772,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "SENSEX5026JULFUT",
                     Some("SENSEX50"),
                     "BFO-FUT",
-                    "BFO",
+                    VENUE_BFO,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -735,7 +784,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "FOCIT26JULFUT",
                     Some("FOCIT"),
                     "BFO-FUT",
-                    "BFO",
+                    VENUE_BFO,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -747,7 +796,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "NIFTYFPI26OCT1690PE",
                     Some("NIFTYFPI"),
                     "NFO-OPT",
-                    "NFO",
+                    VENUE_NFO,
                     KiteInstrumentType::PutOption,
                 ))
                 .unwrap(),
@@ -762,7 +811,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             "UNKNOWN26JULFUT",
             Some("UNKNOWN"),
             "NFO-FUT",
-            "NFO",
+            VENUE_NFO,
             KiteInstrumentType::Future,
         );
 
@@ -775,7 +824,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             "MCXBULLDEX",
             Some("MCXBULLDEX"),
             "INDICES",
-            "MCX",
+            VENUE_MCX,
             KiteInstrumentType::Equity,
         )]);
 
@@ -785,7 +834,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "MCXBULLDEX26AUGFUT",
                     Some("MCXBULLDEX"),
                     "MCX-FUT",
-                    "MCX",
+                    VENUE_MCX,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -797,7 +846,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "GOLD26AUGFUT",
                     Some("GOLD"),
                     "MCX-FUT",
-                    "MCX",
+                    VENUE_MCX,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -809,7 +858,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "COPPER26AUGFUT",
                     Some("COPPER"),
                     "NCO-FUT",
-                    "NCO",
+                    VENUE_NCO,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -828,7 +877,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                         &format!("{underlying}26JULFUT"),
                         Some(underlying),
                         "CDS-FUT",
-                        "CDS",
+                        VENUE_CDS,
                         KiteInstrumentType::Future,
                     ))
                     .unwrap(),
@@ -841,7 +890,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "USDINR26JULFUT",
                     Some("USDINR"),
                     "CDS-FUT",
-                    "CDS",
+                    VENUE_CDS,
                     KiteInstrumentType::Future,
                 ))
                 .unwrap(),
@@ -853,7 +902,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                     "UNKNOWN26JULFUT",
                     Some("UNKNOWN"),
                     "CDS-FUT",
-                    "CDS",
+                    VENUE_CDS,
                     KiteInstrumentType::Future,
                 ))
                 .is_err()
@@ -867,7 +916,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             "EURUSD26JULFUT",
             Some("EURUSD"),
             "CDS-FUT",
-            "CDS",
+            VENUE_CDS,
             KiteInstrumentType::Future,
         );
         future.expiry = Some(Date::new(2026, 7, 30).unwrap());
@@ -894,7 +943,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                 "EURUSD26JUL125CE",
                 Some("EURUSD"),
                 "CDS-OPT",
-                "CDS",
+                VENUE_CDS,
                 instrument_type,
             );
             option.expiry = Some(Date::new(2026, 7, 30).unwrap());
@@ -904,11 +953,62 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
 
             assert_eq!(parsed.option_kind, option_kind);
             assert_eq!(parsed.strike_price, Price::from("1.25"));
-            assert_eq!(parsed.currency, Currency::USD());
+            assert_eq!(parsed.strike_currency, Currency::USD());
+            assert_eq!(parsed.quote_currency, Currency::USD());
+            assert_eq!(parsed.settlement_currency, Currency::INR());
+            assert_eq!(parsed.exercise_style, Some(ExerciseStyle::European));
+            assert_eq!(parsed.settlement_type, Some(SettlementType::Cash));
             assert_eq!(
                 instrument_token(&InstrumentAny::OptionContract(parsed)).unwrap(),
                 42,
             );
+        }
+    }
+
+    #[test]
+    fn links_options_to_the_underlying_and_sets_settlement_type() {
+        let csv = KiteInstrumentCsv::new(Bytes::from_static(b"\
+instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange
+256265,1001,NIFTY 50,NIFTY 50,0,,,0,0,EQ,INDICES,NSE
+408065,1594,INFY,INFOSYS,0,,,0.05,1,EQ,NSE,NSE
+5720578,22346,NIFTY26DEC24000CE,NIFTY,0,2026-12-29,24000,0.05,75,CE,NFO-OPT,NFO
+5720579,22347,INFY26DEC1500PE,INFY,0,2026-12-29,1500,0.05,400,PE,NFO-OPT,NFO
+265,1,SENSEX,SENSEX,0,,0,0,0,EQ,INDICES,BSE
+274441,1072,BANKEX,BSE INDEX BANKEX,0,,0,0,0,EQ,INDICES,BSE
+286729,1120,SNSX50,BSE INDEX SNSX50,0,,0,0,0,EQ,INDICES,BSE
+421641,1647,BSE FOCUSED IT,BSE INDEX BSE FOCUSED IT,0,,0,0,0,EQ,INDICES,BSE
+211571717,826452,BANKEX26DEC72700CE,BANKEX,0,2026-12-31,72700,0.05,30,CE,BFO-OPT,BFO
+210070021,820586,FOCIT26DEC45900CE,FOCIT,0,2026-12-31,45900,0.05,45,CE,BFO-OPT,BFO
+211248133,825188,SENSEX26D0385000CE,SENSEX,0,2026-12-03,85000,0.05,20,CE,BFO-OPT,BFO
+210320901,821566,SENSEX5026DEC25650CE,SENSEX50,0,2026-12-31,25650,0.05,75,CE,BFO-OPT,BFO
+"));
+        let instruments = parse_instruments_csv(&csv, None).unwrap();
+
+        for (symbol, underlying, settlement) in [
+            ("NIFTY26DEC24000CE", "NIFTY 50.NSE", SettlementType::Cash),
+            ("INFY26DEC1500PE", "INFY.NSE", SettlementType::Physical),
+            ("BANKEX26DEC72700CE", "BANKEX.BSE", SettlementType::Cash),
+            (
+                "FOCIT26DEC45900CE",
+                "BSE FOCUSED IT.BSE",
+                SettlementType::Cash,
+            ),
+            ("SENSEX26D0385000CE", "SENSEX.BSE", SettlementType::Cash),
+            ("SENSEX5026DEC25650CE", "SNSX50.BSE", SettlementType::Cash),
+        ] {
+            let option = instruments
+                .iter()
+                .find_map(|instrument| match instrument {
+                    InstrumentAny::OptionContract(option)
+                        if option.raw_symbol.as_str() == symbol =>
+                    {
+                        Some(option)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(option.underlying_instrument_id, Some(underlying.into()));
+            assert_eq!(option.settlement_type, Some(settlement));
         }
     }
 

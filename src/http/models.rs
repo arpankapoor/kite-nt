@@ -689,7 +689,7 @@ mod tests {
     use rust_decimal::dec;
     use serde_json::{Value, json};
 
-    use crate::common::consts::VENUE_NSE;
+    use crate::common::consts::{VENUE_MCX, VENUE_NFO, VENUE_NSE};
     use crate::http::error::KiteException;
     use crate::http::models::{
         KiteBasketMargins, KiteHistoricalCandleData, KiteHolding, KiteMarketQuote,
@@ -875,7 +875,7 @@ mod tests {
         let positions: KitePositions = serde_json::from_value(json!({
             "net": [{
                 "tradingsymbol": "GOLDGUINEA17DECFUT",
-                "exchange": "MCX",
+                "exchange": VENUE_MCX,
                 "instrument_token": 53505799,
                 "product": "NRML",
                 "quantity": -3,
@@ -986,7 +986,7 @@ mod tests {
             {
                 "transaction_type": "SELL",
                 "tradingsymbol": "GOLDPETAL23JULFUT",
-                "exchange": "MCX",
+                "exchange": VENUE_MCX,
                 "variety": "regular",
                 "product": "NRML",
                 "order_type": "LIMIT",
@@ -1011,7 +1011,7 @@ mod tests {
             {
                 "transaction_type": "BUY",
                 "tradingsymbol": "NIFTY2371317900PE",
-                "exchange": "NFO",
+                "exchange": VENUE_NFO,
                 "variety": "regular",
                 "product": "NRML",
                 "order_type": "LIMIT",
@@ -1104,7 +1104,7 @@ mod tests {
             json!({
                 "type": if symbol.is_empty() { "" } else { "equity" },
                 "tradingsymbol": symbol,
-                "exchange": if symbol.is_empty() { "" } else { "NFO" },
+                "exchange": if symbol.is_empty() { "" } else { VENUE_NFO },
                 "span": 0,
                 "exposure": 0,
                 "option_premium": 0,

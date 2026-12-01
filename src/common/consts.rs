@@ -15,5 +15,8 @@ pub(crate) const CLIENT_TASK_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) const VENUE_BFO: &str = "BFO";
 pub(crate) const VENUE_BSE: &str = "BSE";
+pub(crate) const VENUE_CDS: &str = "CDS";
+pub(crate) const VENUE_MCX: &str = "MCX";
+pub(crate) const VENUE_NCO: &str = "NCO";
 pub(crate) const VENUE_NFO: &str = "NFO";
 pub(crate) const VENUE_NSE: &str = "NSE";

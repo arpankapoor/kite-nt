@@ -1259,6 +1259,7 @@ mod tests {
     use serde_json::json;
 
     use super::reconcile_fills;
+    use crate::common::consts::{VENUE_MCX, VENUE_NFO, VENUE_NSE};
     use crate::execution::models::{KiteProduct, KiteTradeRecord, KiteTransactionType};
 
     #[test]
@@ -1266,7 +1267,9 @@ mod tests {
         let mut option = option_contract_appl();
         option.id = "INFY26DEC1500CE.NFO".into();
         option.raw_symbol = option.id.symbol;
-        option.currency = Currency::INR();
+        option.strike_currency = Currency::INR();
+        option.quote_currency = Currency::INR();
+        option.settlement_currency = Currency::INR();
         option.info = Some(Params::new(
             [("instrument_token".to_owned(), json!(42))].into(),
         ));
@@ -1280,7 +1283,7 @@ mod tests {
             order_id: "3".into(),
             exchange_order_id: None,
             trading_symbol: "INFY26DEC1500CE".into(),
-            exchange: "NFO".into(),
+            exchange: VENUE_NFO.into(),
             instrument_token: 42,
             transaction_type: KiteTransactionType::Sell,
             product: KiteProduct::Normal,
@@ -1293,7 +1296,7 @@ mod tests {
         let mtf = KiteTradeRecord {
             trade_id: "1".into(),
             order_id: "1".into(),
-            exchange: "NSE".into(),
+            exchange: VENUE_NSE.into(),
             trading_symbol: "INFY".into(),
             product: KiteProduct::MarginTradingFacility,
             ..nfo.clone()
@@ -1301,7 +1304,7 @@ mod tests {
         let mcx = KiteTradeRecord {
             trade_id: "2".into(),
             order_id: "2".into(),
-            exchange: "MCX".into(),
+            exchange: VENUE_MCX.into(),
             trading_symbol: "GOLDPETAL26DECFUT".into(),
             ..nfo.clone()
         };
