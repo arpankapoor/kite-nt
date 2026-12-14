@@ -75,4 +75,4 @@ hooks = [{ id = "cargo-machete" }]
 [[repos]]
 repo = "https://github.com/EmbarkStudios/cargo-deny"
 rev = "0.22.3"
-hooks = [{ id = "cargo-deny", args = ["check"] }]
+hooks = [{ id = "cargo-deny", args = ["check", "-D", "unmatched-skip"] }]
