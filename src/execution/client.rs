@@ -849,8 +849,16 @@ impl ExecutionClient for KiteExecutionClient {
             self.http_client.get_holdings(),
         )?;
         let mut reports = HashMap::<InstrumentId, PositionStatusReport>::new();
+        let matches_instrument = |exchange: &str, symbol: &str| {
+            cmd.instrument_id
+                .is_none_or(|id| id.venue.as_str() == exchange && id.symbol.as_str() == symbol)
+        };
 
+        // Kite returns account-wide snapshots, so unrelated rows may reference unloaded instruments.
         for holding in holdings {
+            if !matches_instrument(&holding.exchange, &holding.trading_symbol) {
+                continue;
+            }
             let instrument = instruments_get(
                 &self.instruments,
                 &holding.exchange,
@@ -865,7 +873,9 @@ impl ExecutionClient for KiteExecutionClient {
             merge_position_report(&mut reports, report)?;
         }
         for position in positions.net {
-            if position.quantity == 0 {
+            if position.quantity == 0
+                || !matches_instrument(&position.exchange, &position.trading_symbol)
+            {
                 continue;
             }
             let instrument = instruments_get(
@@ -911,13 +921,7 @@ impl ExecutionClient for KiteExecutionClient {
             );
         }
 
-        Ok(reports
-            .into_values()
-            .filter(|report| {
-                cmd.instrument_id
-                    .is_none_or(|instrument_id| report.instrument_id == instrument_id)
-            })
-            .collect())
+        Ok(reports.into_values().collect())
     }
 }
 
