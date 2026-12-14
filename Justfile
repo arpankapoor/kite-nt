@@ -13,6 +13,7 @@ clean:
 update:
     cargo upgrade
     prek autoupdate
+    npx --yes actions-up --yes
 
 # Create a local release commit and annotated tag.
 release version="minor":
