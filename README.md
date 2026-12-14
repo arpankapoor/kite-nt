@@ -1,5 +1,8 @@
 # kite-nt
 
+[![crates.io](https://img.shields.io/crates/v/kite-nt.svg)](https://crates.io/crates/kite-nt)
+[![docs.rs](https://docs.rs/kite-nt/badge.svg)](https://docs.rs/kite-nt)
+
 > [!IMPORTANT]
 > Independent project; not affiliated with, endorsed by, or supported by
 > Nautech Systems Pty Ltd or its NautilusTrader project, nor by Zerodha Broking
