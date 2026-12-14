@@ -29,7 +29,7 @@ hooks = [{ id = "taplo-format" }]
 
 [[repos]]
 repo = "https://github.com/crate-ci/typos"
-rev = "v1.52.2"
+rev = "v1.53.0"
 hooks = [{ id = "typos" }]
 
 [[repos]]
@@ -39,12 +39,12 @@ hooks = [{ id = "markdownlint-cli2" }]
 
 [[repos]]
 repo = "https://github.com/koalaman/shellcheck-precommit"
-rev = "v0.11.0"
+rev = "v0.12.0"
 hooks = [{ id = "shellcheck" }]
 
 [[repos]]
 repo = "https://github.com/scop/pre-commit-shfmt"
-rev = "v3.14.1-1"
+rev = "v3.15.0-1"
 hooks = [
   { id = "shfmt", args = [
     "-i",
@@ -74,5 +74,5 @@ hooks = [{ id = "cargo-machete" }]
 
 [[repos]]
 repo = "https://github.com/EmbarkStudios/cargo-deny"
-rev = "0.22.2"
+rev = "0.22.3"
 hooks = [{ id = "cargo-deny", args = ["check"] }]
