@@ -9,7 +9,7 @@ use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::data::BarType;
 use nautilus_model::identifiers::InstrumentId;
 use nautilus_model::instruments::{Instrument, InstrumentAny};
-use nautilus_network::http::{HttpClient, HttpMethod, HttpResponse};
+use nautilus_network::http::{HttpClient, HttpMethod, HttpRedirectPolicy, HttpResponse};
 use nautilus_network::ratelimiter::quota::Quota;
 use nautilus_network::retry::{RetryManager, create_http_retry_manager};
 use serde::Serialize;
@@ -97,6 +97,7 @@ impl KiteHttpClient {
             .headers(headers)
             .keyed_quotas(keyed_quotas)
             .maybe_default_quota(DEFAULT_QUOTA)
+            .redirect_policy(HttpRedirectPolicy::Reject)
             .redact_url(true)
             .timeout_secs(TIMEOUT_SECONDS)
             .build()?;

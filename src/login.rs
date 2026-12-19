@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use nautilus_core::hex;
 use nautilus_core::string::secret::SecretString;
-use nautilus_network::http::{HttpClient, HttpMethod, Url};
+use nautilus_network::http::{HttpClient, HttpMethod, HttpRedirectPolicy, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -53,6 +53,7 @@ pub async fn exchange_request_token(
     ]);
     let client = HttpClient::builder()
         .headers(headers)
+        .redirect_policy(HttpRedirectPolicy::Reject)
         .redact_url(true)
         .timeout_secs(TIMEOUT_SECONDS)
         .build()?;
