@@ -795,6 +795,12 @@ impl ExecutionClient for KiteExecutionClient {
         let cache = self.core.cache();
         orders
             .into_iter()
+            .filter(|order| {
+                cmd.instrument_id.is_none_or(|id| {
+                    id.venue.as_str() == order.exchange.as_str()
+                        && id.symbol.as_str() == order.trading_symbol.as_str()
+                })
+            })
             .map(|order| {
                 order_status_report(
                     &self.instruments,
@@ -807,9 +813,6 @@ impl ExecutionClient for KiteExecutionClient {
             .collect::<anyhow::Result<Vec<_>>>()
             .map(|mut reports| {
                 reports.retain(|report| {
-                    let matches_instrument = cmd
-                        .instrument_id
-                        .is_none_or(|instrument_id| report.instrument_id == instrument_id);
                     let is_active =
                         report.order_status.is_open() || report.order_status.is_inflight();
                     let matches_open_filter = if cmd.open_only { is_active } else { true };
@@ -820,7 +823,7 @@ impl ExecutionClient for KiteExecutionClient {
                         true
                     };
 
-                    matches_instrument && matches_open_filter && matches_time_range
+                    matches_open_filter && matches_time_range
                 });
                 reports
             })
