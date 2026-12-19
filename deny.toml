@@ -37,4 +37,5 @@ skip = [
   { crate = "redox_syscall@0.5", reason = "Required by parking_lot_core 0.9" },
   { crate = "syn@2", reason = "Required by procedural macros" },
   { crate = "webpki-roots@0.26", reason = "Required by tokio-tungstenite" },
+  { crate = "windows-link@0.100", reason = "Required by jni 0.22 via rustls-platform-verifier" },
 ]

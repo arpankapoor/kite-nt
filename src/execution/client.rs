@@ -383,6 +383,10 @@ impl ExecutionClient for KiteExecutionClient {
         true
     }
 
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
     fn handles_order_venue(&self, venue: Venue) -> bool {
         matches!(
             venue.as_str(),
