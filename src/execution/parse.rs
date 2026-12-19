@@ -3,7 +3,9 @@ use nautilus_common::messages::execution::ModifyOrder;
 use nautilus_core::correctness::CorrectnessError;
 use nautilus_core::datetime::NANOSECONDS_IN_MINUTE;
 use nautilus_core::{Params, UnixNanos};
-use nautilus_model::enums::{LiquiditySide, OrderStatus, OrderType, PositionSide, TimeInForce};
+use nautilus_model::enums::{
+    AvgPxReconciliation, LiquiditySide, OrderStatus, OrderType, PositionSide, TimeInForce,
+};
 use nautilus_model::identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId};
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
@@ -462,7 +464,9 @@ fn parse_position(
         None,
         None,
         (!average_price.is_zero()).then_some(average_price),
-    ))
+    )
+    // Kite uses FIFO entry averages, which can differ from Nautilus's weighted average.
+    .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly))
 }
 
 fn validate_order_instrument(
@@ -647,7 +651,9 @@ mod tests {
     use nautilus_core::UnixNanos;
     use nautilus_core::datetime::NANOSECONDS_IN_MINUTE;
     use nautilus_core::params::Params;
-    use nautilus_model::enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce};
+    use nautilus_model::enums::{
+        AvgPxReconciliation, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+    };
     use nautilus_model::identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol};
     use nautilus_model::instruments::stubs::futures_contract_es;
     use nautilus_model::instruments::{Equity, Instrument, InstrumentAny};
@@ -737,11 +743,19 @@ mod tests {
             parse_position_status_report(&position, &instrument, account_id, ts_init).unwrap();
         assert_eq!(position_report.position_side, PositionSide::Short);
         assert_eq!(position_report.quantity.as_decimal(), dec!(3));
+        assert_eq!(
+            position_report.avg_px_open_reconciliation,
+            AvgPxReconciliation::OpeningOnly
+        );
 
         let holding: KiteHolding = serde_json::from_value(holding_json()).unwrap();
         let holding_report =
             parse_holding_status_report(&holding, &instrument, account_id, ts_init).unwrap();
         assert_eq!(holding_report.quantity.as_decimal(), dec!(3));
+        assert_eq!(
+            holding_report.avg_px_open_reconciliation,
+            AvgPxReconciliation::OpeningOnly
+        );
     }
 
     #[test]
