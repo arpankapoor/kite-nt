@@ -124,6 +124,9 @@ impl KiteHttpClient {
 
     /// Loads Kite [historical candle data] and converts it to Nautilus bars and open interest.
     ///
+    /// `from` and `to` are interpreted as candle opening times in Indian Standard Time (UTC+05:30).
+    /// Returned data uses the opening time as `ts_event` and the interval close as `ts_init`.
+    ///
     /// [historical candle data]: https://kite.trade/docs/connect/v3/historical/
     pub async fn get_historical_candles(
         &self,

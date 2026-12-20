@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use jiff::civil::{Date, Time};
 use nautilus_core::UnixNanos;
 use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
-use nautilus_core::nanos::DurationNanos;
 use nautilus_core::params::Params;
 use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_model::data::bar::get_bar_interval_ns;
 use nautilus_model::data::{Bar, BarType};
 use nautilus_model::enums::{
     AssetClass, BarAggregation, ExerciseStyle, OptionKind, OptionPremiumStyle, PriceType,
@@ -93,12 +93,7 @@ pub(crate) fn parse_historical_candles(
     // Kite timestamps candles at the interval open. Historical bars and OI
     // become available only at the interval close to avoid look-ahead.
     // https://nautilustrader.io/docs/latest/concepts/backtesting/bar-execution/#bar-timestamp-convention
-    // All supported Kite candle intervals have a fixed duration.
-    let interval = DurationNanos::try_from(bar_type.spec().timedelta()).map_err(|error| {
-        CorrectnessError::PredicateViolation {
-            message: format!("invalid historical bar interval {bar_type}: {error}"),
-        }
-    })?;
+    let interval = get_bar_interval_ns(&bar_type);
     let mut bars = Vec::with_capacity(candles.len());
     let mut open_interest = Vec::with_capacity(candles.len());
     let include_open_interest = supports_open_interest(instrument);

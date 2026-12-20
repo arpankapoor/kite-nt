@@ -18,6 +18,7 @@ use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_model::data::DataType;
+use nautilus_model::data::bar::get_bar_interval_ns;
 use nautilus_model::identifiers::{ClientId, InstrumentId, Venue};
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio_stream::StreamExt;
@@ -559,8 +560,12 @@ impl DataClient for KiteDataClient {
             })?,
             None => get_atomic_clock_realtime().get_time_ns(),
         };
-        let start = unix_nanos_to_india_datetime(start_ns);
-        let end = unix_nanos_to_india_datetime(end_ns);
+        if start_ns > end_ns {
+            return Err(CorrectnessError::PredicateViolation {
+                message: "Kite historical bar start must not exceed end".to_owned(),
+            }
+            .into());
+        }
         let http_client = self.http_client.clone();
         let sender = self.data_sender.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
@@ -571,11 +576,20 @@ impl DataClient for KiteDataClient {
         self.tasks.spawn(async move {
             let mut failures = Vec::new();
             for (bar_type, instrument) in requests {
+                // Nautilus requests candle closing times; Kite queries opening times.
+                let interval = get_bar_interval_ns(&bar_type);
+                let start = unix_nanos_to_india_datetime(
+                    start_ns.checked_sub(interval).unwrap_or_default(),
+                );
+                let end = unix_nanos_to_india_datetime(
+                    end_ns.checked_sub(interval).unwrap_or_default(),
+                );
                 match http_client
                     .get_historical_candles(&instrument, bar_type, start, end, false, limit)
                     .await
                 {
-                    Ok(data) => {
+                    Ok(mut data) => {
+                        data.bars.retain(|bar| (start_ns..=end_ns).contains(&bar.ts_init));
                         let response = DataResponse::Bars(BarsResponse::new(
                             request_id,
                             client_id,
