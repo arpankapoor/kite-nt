@@ -5,7 +5,6 @@ use std::sync::Arc;
 use jiff::Span;
 use jiff::civil::DateTime;
 use nautilus_core::correctness::CorrectnessError;
-use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::data::BarType;
 use nautilus_model::identifiers::InstrumentId;
 use nautilus_model::instruments::{Instrument, InstrumentAny};
@@ -159,9 +158,7 @@ impl KiteHttpClient {
                 limit,
             )
             .await?;
-        let ts_init = get_atomic_clock_realtime().get_time_ns();
-
-        let mut data = parse_historical_candles(candles, instrument, bar_type, ts_init);
+        let mut data = parse_historical_candles(candles, instrument, bar_type)?;
         data.bars.sort_unstable_by_key(|bar| bar.ts_event);
         data.open_interest
             .sort_unstable_by_key(|open_interest| open_interest.ts_event);

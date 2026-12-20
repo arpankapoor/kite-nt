@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use jiff::civil::{Date, Time};
 use nautilus_core::UnixNanos;
 use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
+use nautilus_core::nanos::DurationNanos;
 use nautilus_core::params::Params;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::data::{Bar, BarType};
@@ -88,13 +89,29 @@ pub(crate) fn parse_historical_candles(
     candles: Vec<KiteHistoricalCandle>,
     instrument: &InstrumentAny,
     bar_type: BarType,
-    ts_init: UnixNanos,
-) -> KiteHistoricalData {
+) -> CorrectnessResult<KiteHistoricalData> {
+    // Kite timestamps candles at the interval open. Historical bars and OI
+    // become available only at the interval close to avoid look-ahead.
+    // https://nautilustrader.io/docs/latest/concepts/backtesting/bar-execution/#bar-timestamp-convention
+    // All supported Kite candle intervals have a fixed duration.
+    let interval = DurationNanos::try_from(bar_type.spec().timedelta()).map_err(|error| {
+        CorrectnessError::PredicateViolation {
+            message: format!("invalid historical bar interval {bar_type}: {error}"),
+        }
+    })?;
     let mut bars = Vec::with_capacity(candles.len());
     let mut open_interest = Vec::with_capacity(candles.len());
     let include_open_interest = supports_open_interest(instrument);
     for candle in candles {
         let timestamp = UnixNanos::from(candle.timestamp);
+        let ts_init = timestamp.checked_add(interval).ok_or_else(|| {
+            CorrectnessError::PredicateViolation {
+                message: format!(
+                    "historical candle close timestamp overflow at {}",
+                    candle.timestamp
+                ),
+            }
+        })?;
 
         if include_open_interest && let Some(value) = candle.open_interest {
             open_interest.push(KiteHistoricalOpenInterest::new(
@@ -113,10 +130,10 @@ pub(crate) fn parse_historical_candles(
             }
         }
     }
-    KiteHistoricalData {
+    Ok(KiteHistoricalData {
         bars,
         open_interest,
-    }
+    })
 }
 
 fn parse_historical_candle(
@@ -1097,10 +1114,22 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             vec![candle.clone(), invalid_candle, candle.clone()],
             &instrument,
             bar_type,
-            99.into(),
-        );
+        )
+        .unwrap();
         assert_eq!(data.bars.len(), 2);
+        assert_eq!(data.bars[0].ts_init, 1_700_000_060_000_000_000_u64);
         assert!(data.open_interest.is_empty());
+
+        for (interval, nanos) in [
+            ("1-HOUR", 3_600_000_000_000_u64),
+            ("1-DAY", 86_400_000_000_000_u64),
+        ] {
+            let bar_type =
+                BarType::from(format!("{}-{interval}-LAST-EXTERNAL", instrument.id()).as_str());
+            let data =
+                parse_historical_candles(vec![candle.clone()], &instrument, bar_type).unwrap();
+            assert_eq!(data.bars[0].ts_init.as_u64(), ts_event.as_u64() + nanos);
+        }
 
         let future = InstrumentAny::FuturesContract(futures_contract_es(None, None));
         let future_bar_type = BarType::new(
@@ -1108,9 +1137,10 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             BAR_SPEC_1_MINUTE_LAST,
             AggregationSource::External,
         );
-        let data = parse_historical_candles(vec![candle], &future, future_bar_type, 99.into());
+        let data = parse_historical_candles(vec![candle], &future, future_bar_type).unwrap();
         assert_eq!(data.open_interest.len(), 1);
         assert_eq!(data.open_interest[0].open_interest, 678);
+        assert_eq!(data.open_interest[0].ts_init, data.bars[0].ts_init);
     }
 
     fn instrument(
