@@ -572,6 +572,7 @@ impl DataClient for KiteDataClient {
         let request_id = request.request_id;
         let params = request.params;
         let limit = request.limit;
+        let single_series = requests.len() == 1;
 
         self.tasks.spawn(async move {
             let mut failures = Vec::new();
@@ -600,9 +601,13 @@ impl DataClient for KiteDataClient {
                             get_atomic_clock_realtime().get_time_ns(),
                             params.clone(),
                         ));
-                        let envelope = DataResponseEnvelope::new(response, false, None);
+                        // A completed single-series response permits catalog write-back.
+                        let envelope = DataResponseEnvelope::new(response, single_series, None);
                         if let Err(error) = sender.send(DataEvent::ResponseEnvelope(envelope)) {
                             tracing::warn!(%error, %bar_type, "Failed to publish Kite historical bars");
+                            return;
+                        }
+                        if single_series {
                             return;
                         }
                     }
