@@ -247,9 +247,9 @@ impl KiteExecutionClient {
             );
             return;
         };
-        let request = match parse_kite_product(params).and_then(|product| {
-            parse_place_order_request(&order, instrument, product, None, ts_init)
-        }) {
+        let request = match parse_kite_product(params)
+            .and_then(|product| parse_place_order_request(&order, instrument, product, ts_init))
+        {
             Ok(request) => request,
             Err(error) => {
                 self.emitter.emit_order_denied(&order, &error.to_string());

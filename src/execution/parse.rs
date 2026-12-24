@@ -2,7 +2,7 @@ use jiff::civil::DateTime;
 use nautilus_common::messages::execution::ModifyOrder;
 use nautilus_core::correctness::CorrectnessError;
 use nautilus_core::datetime::NANOSECONDS_IN_MINUTE;
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UnixNanos, hex};
 use nautilus_model::enums::{
     AvgPxReconciliation, LiquiditySide, OrderStatus, OrderType, PositionSide, TimeInForce,
 };
@@ -13,6 +13,7 @@ use nautilus_model::reports::{FillReport, OrderStatusReport, PositionStatusRepor
 use nautilus_model::types::{AccountBalance, Currency, MarginBalance, Money, Quantity};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::common::consts::{INDIA_TIME_ZONE, VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
@@ -299,11 +300,17 @@ pub(crate) fn parse_holding_status_report(
     )
 }
 
+// Kite limits tags to 20 alphanumeric characters. Hash the full ID so orders
+// differing only in their sequence number can still be identified after a restart.
+fn kite_order_tag(client_order_id: ClientOrderId) -> String {
+    let digest = Sha256::digest(client_order_id.as_str().as_bytes());
+    hex::encode(digest.split_at(10).0)
+}
+
 pub(crate) fn parse_place_order_request(
     order: &OrderAny,
     instrument: &InstrumentAny,
     product: KiteProduct,
-    tag: Option<String>,
     ts_submission: UnixNanos,
 ) -> Result<KitePlaceOrderRequest, KiteExecutionParseError> {
     validate_order_instrument(order.instrument_id(), instrument)?;
@@ -383,7 +390,7 @@ pub(crate) fn parse_place_order_request(
         .then_some(-1),
         autoslice: None,
         algo_id: None,
-        tag,
+        tag: Some(kite_order_tag(order.client_order_id())),
     })
 }
 
@@ -667,7 +674,7 @@ mod tests {
         KiteOrderRecord, KiteOrderType, KiteOrderUpdate, KiteProduct, KiteTradeRecord,
     };
     use crate::execution::parse::{
-        KiteExecutionParseError, parse_account_state, parse_fill_report,
+        KiteExecutionParseError, kite_order_tag, parse_account_state, parse_fill_report,
         parse_holding_status_report, parse_order_status_report, parse_order_update_report,
         parse_place_order_request, parse_position_status_report,
     };
@@ -805,6 +812,7 @@ mod tests {
     fn converts_supported_orders_to_kite_requests() {
         let instrument = instrument();
         let market_order = OrderTestBuilder::new(OrderType::Market)
+            .client_order_id("O-20261224-091500-001-001-1".into())
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from(10))
@@ -815,10 +823,14 @@ mod tests {
             &market_order,
             &instrument,
             KiteProduct::Intraday,
-            None,
             ts_submission,
         )
         .unwrap();
+        assert_eq!(request.tag.as_deref(), Some("ec0bcff65f87e37f9780"));
+        assert_ne!(
+            request.tag,
+            Some(kite_order_tag("O-20261224-091500-001-001-2".into()))
+        );
         assert_eq!(request.market_protection, Some(-1));
 
         let ttl_order = OrderTestBuilder::new(OrderType::Limit)
@@ -834,7 +846,6 @@ mod tests {
             &ttl_order,
             &instrument,
             KiteProduct::Intraday,
-            None,
             ts_submission,
         )
         .unwrap();
@@ -869,7 +880,6 @@ mod tests {
                 &order(75),
                 &instrument,
                 KiteProduct::CashAndCarry,
-                None,
                 UnixNanos::default(),
             )
             .is_err()
@@ -879,7 +889,6 @@ mod tests {
                 &order(76),
                 &instrument,
                 KiteProduct::Normal,
-                None,
                 UnixNanos::default(),
             )
             .is_err()
@@ -889,7 +898,6 @@ mod tests {
             &order(75),
             &instrument,
             KiteProduct::Normal,
-            None,
             UnixNanos::default(),
         )
         .unwrap();
