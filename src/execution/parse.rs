@@ -463,7 +463,7 @@ fn parse_position(
         ts_init,
         None,
         None,
-        (!average_price.is_zero()).then_some(average_price),
+        (signed_quantity != 0 && !average_price.is_zero()).then_some(average_price),
     )
     // Kite uses FIFO entry averages, which can differ from Nautilus's weighted average.
     .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly))

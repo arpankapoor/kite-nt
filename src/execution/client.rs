@@ -115,11 +115,8 @@ impl KiteExecutionClient {
             .iter()
             .copied()
             .collect::<HashSet<_>>();
-        for position in positions
-            .net
-            .iter()
-            .filter(|position| position.quantity != 0)
-        {
+        // Load instruments even for zero quantities so a restart can report positions closed today.
+        for position in &positions.net {
             instrument_universe.insert(parse_instrument_id(
                 &position.exchange,
                 &position.trading_symbol,
@@ -880,9 +877,7 @@ impl ExecutionClient for KiteExecutionClient {
             merge_position_report(&mut reports, report)?;
         }
         for position in positions.net {
-            if position.quantity == 0
-                || !matches_instrument(&position.exchange, &position.trading_symbol)
-            {
+            if !matches_instrument(&position.exchange, &position.trading_symbol) {
                 continue;
             }
             let instrument = instruments_get(
@@ -911,7 +906,7 @@ impl ExecutionClient for KiteExecutionClient {
                 continue;
             }
 
-            // Kite omits closed positions, so absence from its complete snapshot means flat.
+            // Kite can drop closed positions overnight. Only infer flat after both snapshots succeed.
             reports.insert(
                 position.instrument_id,
                 PositionStatusReport::new(
@@ -1037,6 +1032,14 @@ fn merge_position_report(
         reports.insert(report.instrument_id, report);
         return Ok(());
     };
+    // A closed intraday position can coexist with a holding. Keep the holding's entry price.
+    if report.quantity.is_zero() {
+        return Ok(());
+    }
+    if existing.quantity.is_zero() {
+        *existing = report;
+        return Ok(());
+    }
     let signed_quantity = existing.signed_decimal_qty + report.signed_decimal_qty;
     let position_side = if signed_quantity.is_sign_positive() {
         PositionSide::Long
@@ -1263,15 +1266,45 @@ mod tests {
 
     use nautilus_common::messages::execution::GenerateFillReports;
     use nautilus_core::{Params, UUID4, UnixNanos};
+    use nautilus_model::enums::PositionSide;
     use nautilus_model::instruments::InstrumentAny;
     use nautilus_model::instruments::stubs::option_contract_appl;
-    use nautilus_model::types::Currency;
+    use nautilus_model::reports::PositionStatusReport;
+    use nautilus_model::types::{Currency, Quantity};
     use rust_decimal::dec;
     use serde_json::json;
 
-    use super::reconcile_fills;
+    use super::{merge_position_report, reconcile_fills};
     use crate::common::consts::{VENUE_MCX, VENUE_NFO, VENUE_NSE};
     use crate::execution::models::{KiteProduct, KiteTradeRecord, KiteTransactionType};
+
+    #[test]
+    fn flat_position_preserves_holding_quantity_and_entry_price() {
+        let instrument_id = "SBIN.NSE".into();
+        let report = |side, quantity, average| {
+            PositionStatusReport::new(
+                "KITE-001".into(),
+                instrument_id,
+                side,
+                Quantity::from(quantity),
+                1.into(),
+                1.into(),
+                None,
+                None,
+                average,
+            )
+        };
+        let flat = report(PositionSide::Flat, 0, None);
+        let holding = report(PositionSide::Long, 20, Some(dec!(400)));
+
+        for (first, second) in [(&flat, &holding), (&holding, &flat)] {
+            let mut reports = HashMap::new();
+            merge_position_report(&mut reports, first.clone()).unwrap();
+            assert_eq!(reports.get(&instrument_id), Some(first));
+            merge_position_report(&mut reports, second.clone()).unwrap();
+            assert_eq!(reports.get(&instrument_id), Some(&holding));
+        }
+    }
 
     #[test]
     fn reconciles_supported_fills_in_a_mixed_account() {
