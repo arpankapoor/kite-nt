@@ -38,4 +38,5 @@ skip = [
   { crate = "syn@2", reason = "Required by procedural macros" },
   { crate = "webpki-roots@0.26", reason = "Required by tokio-tungstenite" },
   { crate = "windows-link@0.100", reason = "Required by jni 0.22 via rustls-platform-verifier" },
+  { crate = "windows-link@0.101", reason = "Required by tokio 1.55" },
 ]

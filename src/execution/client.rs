@@ -742,14 +742,14 @@ impl ExecutionClient for KiteExecutionClient {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let venue_order_id = match (cmd.venue_order_id, cmd.client_order_id) {
             (Some(venue_order_id), _) => venue_order_id,
-            (None, Some(client_order_id)) => {
-                let Some(venue_order_id) =
-                    self.core.cache().venue_order_id(&client_order_id).copied()
-                else {
-                    return Ok(None);
-                };
-                venue_order_id
-            }
+            (None, Some(client_order_id)) => self
+                .core
+                .cache()
+                .venue_order_id(&client_order_id)
+                .copied()
+                .with_context(|| {
+                    format!("Cannot query Kite order {client_order_id} without a venue order ID")
+                })?,
             (None, None) => anyhow::bail!(
                 "Kite order status report requires a client or venue order identifier"
             ),
