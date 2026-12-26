@@ -16,11 +16,12 @@ use rust_decimal::prelude::ToPrimitive;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::common::consts::{INDIA_TIME_ZONE, VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
+use crate::common::consts::INDIA_TIME_ZONE;
 use crate::common::parse::{instrument_price, instrument_quantity};
 use crate::execution::models::{
-    KITE_PRODUCT_PARAM, KiteModifyOrderRequest, KiteOrderRecord, KiteOrderStatus, KiteOrderType,
-    KiteOrderUpdate, KitePlaceOrderRequest, KiteProduct, KiteTradeRecord, KiteValidity,
+    ExecutionMarket, KITE_PRODUCT_PARAM, KiteModifyOrderRequest, KiteOrderRecord, KiteOrderStatus,
+    KiteOrderType, KiteOrderUpdate, KitePlaceOrderRequest, KiteProduct, KiteTradeRecord,
+    KiteValidity,
 };
 use crate::http::models::{KiteHolding, KitePosition, KiteUserMargins};
 use crate::instruments::instrument_token;
@@ -313,8 +314,14 @@ pub(crate) fn parse_place_order_request(
     product: KiteProduct,
     ts_submission: UnixNanos,
 ) -> Result<KitePlaceOrderRequest, KiteExecutionParseError> {
-    validate_order_instrument(order.instrument_id(), instrument)?;
-    validate_derivative_product(instrument, product)?;
+    let market = parse_order_market(order.instrument_id(), instrument)?;
+    if market.with_product(product).is_none() {
+        let message = match market {
+            ExecutionMarket::Equity(_) => "Kite equity orders require CNC or MIS",
+            ExecutionMarket::Derivative(_) => "Kite derivative orders require MIS or NRML",
+        };
+        return Err(KiteExecutionParseError::Unsupported(message.to_owned()));
+    }
     validate_order_quantity(instrument, order.quantity())?;
 
     let instrument_id = instrument.id();
@@ -421,7 +428,7 @@ pub(crate) fn parse_modify_order_request(
     cmd: &ModifyOrder,
     instrument: &InstrumentAny,
 ) -> Result<KiteModifyOrderRequest, KiteExecutionParseError> {
-    validate_order_instrument(cmd.instrument_id, instrument)?;
+    parse_order_market(cmd.instrument_id, instrument)?;
     if let Some(quantity) = cmd.quantity {
         validate_order_quantity(instrument, quantity)?;
     }
@@ -476,44 +483,23 @@ fn parse_position(
     .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly))
 }
 
-fn validate_order_instrument(
+fn parse_order_market(
     requested_instrument_id: InstrumentId,
     instrument: &InstrumentAny,
-) -> Result<(), KiteExecutionParseError> {
-    let instrument_id = instrument.id();
-    let venue = instrument_id.venue.as_str();
-    let is_supported = match instrument {
-        InstrumentAny::Equity(_) => matches!(venue, VENUE_NSE | VENUE_BSE),
-        InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_) => {
-            matches!(venue, VENUE_NFO | VENUE_BFO)
-        }
-        _ => false,
-    };
-    if !is_supported {
-        return Err(KiteExecutionParseError::Unsupported(
+) -> Result<ExecutionMarket, KiteExecutionParseError> {
+    let market = ExecutionMarket::from_instrument(instrument).ok_or_else(|| {
+        KiteExecutionParseError::Unsupported(
             "only NSE/BSE equities and NFO/BFO futures and options are supported".to_owned(),
-        ));
-    }
+        )
+    })?;
+    let instrument_id = instrument.id();
     if requested_instrument_id != instrument_id {
         return Err(KiteExecutionParseError::InstrumentMismatch {
             instrument_id,
             reason: format!("request is for {requested_instrument_id}"),
         });
     }
-    Ok(())
-}
-
-fn validate_derivative_product(
-    instrument: &InstrumentAny,
-    product: KiteProduct,
-) -> Result<(), KiteExecutionParseError> {
-    if is_derivative(instrument) && !matches!(product, KiteProduct::Intraday | KiteProduct::Normal)
-    {
-        return Err(KiteExecutionParseError::Unsupported(
-            "Kite derivative orders require MIS or NRML".to_owned(),
-        ));
-    }
-    Ok(())
+    Ok(market)
 }
 
 fn validate_order_quantity(
@@ -529,13 +515,6 @@ fn validate_order_quantity(
         )));
     }
     Ok(())
-}
-
-const fn is_derivative(instrument: &InstrumentAny) -> bool {
-    matches!(
-        instrument,
-        InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_)
-    )
 }
 
 fn kite_order_quantity(quantity: Quantity) -> Result<u64, KiteExecutionParseError> {
@@ -857,6 +836,19 @@ mod tests {
         assert_eq!(request.quantity, 10);
         assert_eq!(request.validity_ttl, Some(60));
         assert_eq!(request.market_protection, None);
+
+        let error = parse_place_order_request(
+            &market_order,
+            &instrument,
+            KiteProduct::Normal,
+            ts_submission,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            KiteExecutionParseError::Unsupported(message)
+                if message == "Kite equity orders require CNC or MIS"
+        ));
     }
 
     #[test]

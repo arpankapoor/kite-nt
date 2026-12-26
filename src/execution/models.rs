@@ -6,10 +6,12 @@
 
 use jiff::civil::{DateTime, Time};
 use nautilus_model::enums::{OrderSide, OrderType, TimeInForce};
+use nautilus_model::instruments::{Instrument, InstrumentAny};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::EnumString;
 
+use crate::common::consts::{VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
 use crate::http::error::KiteException;
 
 /// Nautilus order parameter used to override Kite's product for an order.
@@ -138,6 +140,127 @@ impl From<KiteValidity> for TimeInForce {
             KiteValidity::Day => Self::Day,
             KiteValidity::ImmediateOrCancel => Self::Ioc,
             KiteValidity::TimeToLive => Self::Gtd,
+        }
+    }
+}
+
+/// Supported cash-equity exchanges for Kite execution and charges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EquityVenue {
+    Nse,
+    Bse,
+}
+
+/// Supported derivative exchanges for Kite execution and charges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DerivativeVenue {
+    Nfo,
+    Bfo,
+}
+
+/// Kite products supported for equity orders and fills.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EquityProduct {
+    CashAndCarry,
+    Intraday,
+}
+
+/// Kite products supported for futures and options orders and fills.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DerivativeProduct {
+    Intraday,
+    Normal,
+}
+
+/// Supported Kite execution market classified by asset class and exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecutionMarket {
+    Equity(EquityVenue),
+    Derivative(DerivativeVenue),
+}
+
+/// Validated `(venue, product)` pair for a supported Kite market.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MarketProduct {
+    Equity {
+        venue: EquityVenue,
+        product: EquityProduct,
+    },
+    Derivative {
+        venue: DerivativeVenue,
+        product: DerivativeProduct,
+    },
+}
+
+impl EquityVenue {
+    pub(crate) fn parse(venue: &str) -> Option<Self> {
+        match venue {
+            VENUE_NSE => Some(Self::Nse),
+            VENUE_BSE => Some(Self::Bse),
+            _ => None,
+        }
+    }
+}
+
+impl DerivativeVenue {
+    pub(crate) fn parse(venue: &str) -> Option<Self> {
+        match venue {
+            VENUE_NFO => Some(Self::Nfo),
+            VENUE_BFO => Some(Self::Bfo),
+            _ => None,
+        }
+    }
+}
+
+impl EquityProduct {
+    pub(crate) const fn parse(product: KiteProduct) -> Option<Self> {
+        match product {
+            KiteProduct::CashAndCarry => Some(Self::CashAndCarry),
+            KiteProduct::Intraday => Some(Self::Intraday),
+            _ => None,
+        }
+    }
+}
+
+impl DerivativeProduct {
+    pub(crate) const fn parse(product: KiteProduct) -> Option<Self> {
+        match product {
+            KiteProduct::Intraday => Some(Self::Intraday),
+            KiteProduct::Normal => Some(Self::Normal),
+            _ => None,
+        }
+    }
+}
+
+impl ExecutionMarket {
+    pub(crate) fn parse_exchange(exchange: &str) -> Option<Self> {
+        EquityVenue::parse(exchange)
+            .map(Self::Equity)
+            .or_else(|| DerivativeVenue::parse(exchange).map(Self::Derivative))
+    }
+
+    pub(crate) fn from_instrument(instrument: &InstrumentAny) -> Option<Self> {
+        let instrument_id = instrument.id();
+        let venue = instrument_id.venue.as_str();
+        match instrument {
+            InstrumentAny::Equity(_) => EquityVenue::parse(venue).map(Self::Equity),
+            InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_) => {
+                DerivativeVenue::parse(venue).map(Self::Derivative)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn with_product(self, product: KiteProduct) -> Option<MarketProduct> {
+        match self {
+            Self::Equity(venue) => match EquityProduct::parse(product) {
+                Some(product) => Some(MarketProduct::Equity { venue, product }),
+                None => None,
+            },
+            Self::Derivative(venue) => match DerivativeProduct::parse(product) {
+                Some(product) => Some(MarketProduct::Derivative { venue, product }),
+                None => None,
+            },
         }
     }
 }

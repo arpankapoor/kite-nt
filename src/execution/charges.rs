@@ -5,15 +5,17 @@ use nautilus_core::correctness::CorrectnessError;
 use nautilus_model::enums::OptionKind;
 use nautilus_model::fees::FeeModel;
 use nautilus_model::identifiers::ClientOrderId;
-use nautilus_model::instruments::{Instrument, InstrumentAny};
+use nautilus_model::instruments::InstrumentAny;
 use nautilus_model::orders::{Order, OrderAny};
 use nautilus_model::types::{Currency, Money, Price, Quantity};
 use rust_decimal::{Decimal, RoundingStrategy, dec};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::common::consts::{VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
-use crate::execution::models::{KiteProduct, KiteTransactionType};
+use crate::execution::models::{
+    DerivativeVenue, EquityProduct, EquityVenue, ExecutionMarket, KiteProduct, KiteTransactionType,
+    MarketProduct,
+};
 use crate::http::models::KiteInstrumentType;
 
 const BROKERAGE_CAP: Decimal = dec!(20);
@@ -119,7 +121,7 @@ pub struct KiteGstBreakdown {
 /// option's intrinsic value. Rates were verified against Zerodha's calculator on 2026-10-23.
 #[derive(Debug)]
 pub struct KiteFeeModel {
-    equity_product: KiteProduct,
+    equity_product: EquityProduct,
     commissions: KiteCommissionTracker,
 }
 
@@ -132,11 +134,18 @@ pub fn derivative_order_charges(
     transaction_type: KiteTransactionType,
     turnover: Decimal,
 ) -> Result<KiteChargeBreakdown, KiteChargesError> {
+    let venue = DerivativeVenue::parse(venue).ok_or(KiteChargesError::UnsupportedInstrument)?;
+    derivative_charges(instrument_type, venue, transaction_type, turnover)
+}
+
+fn derivative_charges(
+    instrument_type: KiteInstrumentType,
+    venue: DerivativeVenue,
+    transaction_type: KiteTransactionType,
+    turnover: Decimal,
+) -> Result<KiteChargeBreakdown, KiteChargesError> {
     if turnover.is_sign_negative() {
         return Err(KiteChargesError::NegativeTurnover);
-    }
-    if !matches!(venue, VENUE_NFO | VENUE_BFO) {
-        return Err(KiteChargesError::UnsupportedInstrument);
     }
 
     let (brokerage, transaction_rate, stamp_duty_rate, exchange_rate) = match instrument_type {
@@ -144,20 +153,18 @@ pub fn derivative_order_charges(
             capped_brokerage(turnover),
             FUTURES_STT_RATE,
             FUTURES_STAMP_DUTY_RATE,
-            if venue == VENUE_NFO {
-                NFO_FUTURES_TRANSACTION_RATE
-            } else {
-                Decimal::ZERO
+            match venue {
+                DerivativeVenue::Nfo => NFO_FUTURES_TRANSACTION_RATE,
+                DerivativeVenue::Bfo => Decimal::ZERO,
             },
         ),
         KiteInstrumentType::CallOption | KiteInstrumentType::PutOption => (
             flat_brokerage(turnover),
             OPTIONS_STT_RATE,
             OPTIONS_STAMP_DUTY_RATE,
-            if venue == VENUE_NFO {
-                NFO_OPTIONS_TRANSACTION_RATE
-            } else {
-                BFO_OPTIONS_TRANSACTION_RATE
+            match venue {
+                DerivativeVenue::Nfo => NFO_OPTIONS_TRANSACTION_RATE,
+                DerivativeVenue::Bfo => BFO_OPTIONS_TRANSACTION_RATE,
             },
         ),
         KiteInstrumentType::Equity => return Err(KiteChargesError::UnsupportedInstrument),
@@ -229,13 +236,12 @@ impl KiteChargeBreakdown {
 impl KiteFeeModel {
     /// Creates a fee model using the given product for equity fills.
     pub fn new(equity_product: KiteProduct) -> Result<Self, KiteChargesError> {
-        match equity_product {
-            KiteProduct::CashAndCarry | KiteProduct::Intraday => Ok(Self {
-                equity_product,
-                commissions: KiteCommissionTracker::default(),
-            }),
-            product => Err(KiteChargesError::UnsupportedProduct(product)),
-        }
+        let equity_product = EquityProduct::parse(equity_product)
+            .ok_or(KiteChargesError::UnsupportedProduct(equity_product))?;
+        Ok(Self {
+            equity_product,
+            commissions: KiteCommissionTracker::default(),
+        })
     }
 
     /// Calculates incremental commission from primitive fill values.
@@ -257,6 +263,8 @@ impl KiteFeeModel {
             is_complete,
             |turnover| match instrument_type {
                 KiteInstrumentType::Equity => {
+                    let venue =
+                        EquityVenue::parse(venue).ok_or(KiteChargesError::UnsupportedInstrument)?;
                     equity_order_charges(venue, self.equity_product, transaction_type, turnover)
                 }
                 KiteInstrumentType::Future
@@ -322,10 +330,25 @@ pub(crate) fn fill_commission(
     turnover_before: Decimal,
     fill_turnover: Decimal,
 ) -> Result<Money, KiteFeeModelError> {
-    validate_product(instrument, product)?;
-    commission_delta(turnover_before, fill_turnover, |turnover| {
-        order_charges(instrument, product, transaction_type, turnover)
-    })
+    let market = ExecutionMarket::from_instrument(instrument)
+        .ok_or(KiteChargesError::UnsupportedInstrument)?;
+    let market_product = market
+        .with_product(product)
+        .ok_or(KiteChargesError::UnsupportedProduct(product))?;
+    commission_delta(
+        turnover_before,
+        fill_turnover,
+        |turnover| match market_product {
+            MarketProduct::Equity { venue, product } => {
+                equity_order_charges(venue, product, transaction_type, turnover)
+            }
+            MarketProduct::Derivative { venue, .. } => {
+                let instrument_type = derivative_instrument_type(instrument)
+                    .ok_or(KiteChargesError::UnsupportedInstrument)?;
+                derivative_charges(instrument_type, venue, transaction_type, turnover)
+            }
+        },
+    )
 }
 
 fn commission_delta(
@@ -342,8 +365,8 @@ fn commission_delta(
 /// calculator as verified on 2026-10-23:
 /// <https://zerodha.com/brokerage-calculator>.
 fn equity_order_charges(
-    venue: &str,
-    product: KiteProduct,
+    venue: EquityVenue,
+    product: EquityProduct,
     transaction_type: KiteTransactionType,
     turnover: Decimal,
 ) -> Result<KiteChargeBreakdown, KiteChargesError> {
@@ -352,35 +375,33 @@ fn equity_order_charges(
     }
 
     let (brokerage, transaction_tax, stamp_duty) = match (product, transaction_type) {
-        (KiteProduct::CashAndCarry, KiteTransactionType::Buy) => (
+        (EquityProduct::CashAndCarry, KiteTransactionType::Buy) => (
             Decimal::ZERO,
             round_paise_then_rupee(turnover * DELIVERY_STT_RATE),
             round_paise_then_rupee(turnover * DELIVERY_STAMP_DUTY_RATE),
         ),
-        (KiteProduct::CashAndCarry, KiteTransactionType::Sell) => (
+        (EquityProduct::CashAndCarry, KiteTransactionType::Sell) => (
             Decimal::ZERO,
             round_paise_then_rupee(turnover * DELIVERY_STT_RATE),
             Decimal::ZERO,
         ),
-        (KiteProduct::Intraday, KiteTransactionType::Buy) => (
+        (EquityProduct::Intraday, KiteTransactionType::Buy) => (
             capped_brokerage(turnover),
             Decimal::ZERO,
             round_paise_then_rupee(turnover * INTRADAY_STAMP_DUTY_RATE),
         ),
-        (KiteProduct::Intraday, KiteTransactionType::Sell) => (
+        (EquityProduct::Intraday, KiteTransactionType::Sell) => (
             capped_brokerage(turnover),
             round_paise_then_rupee(turnover * INTRADAY_STT_RATE),
             Decimal::ZERO,
         ),
-        (product, _) => return Err(KiteChargesError::UnsupportedProduct(product)),
     };
     let exchange_turnover_charge = match venue {
-        VENUE_NSE => round_paise(
+        EquityVenue::Nse => round_paise(
             round_paise(turnover * NSE_EQUITY_TRANSACTION_RATE)
                 + round_paise(turnover * NSE_IPFT_RATE),
         ),
-        VENUE_BSE => round_paise(turnover * BSE_EQUITY_TRANSACTION_RATE),
-        _ => return Err(KiteChargesError::UnsupportedInstrument),
+        EquityVenue::Bse => round_paise(turnover * BSE_EQUITY_TRANSACTION_RATE),
     };
     Ok(KiteChargeBreakdown::new(
         turnover,
@@ -393,56 +414,32 @@ fn equity_order_charges(
 
 fn order_charges(
     instrument: &InstrumentAny,
-    product: KiteProduct,
+    equity_product: EquityProduct,
     transaction_type: KiteTransactionType,
     turnover: Decimal,
 ) -> Result<KiteChargeBreakdown, KiteChargesError> {
-    match instrument {
-        InstrumentAny::Equity(_) => equity_order_charges(
-            instrument.id().venue.as_str(),
-            product,
-            transaction_type,
-            turnover,
-        ),
-        InstrumentAny::FuturesContract(_) => derivative_order_charges(
-            KiteInstrumentType::Future,
-            instrument.id().venue.as_str(),
-            transaction_type,
-            turnover,
-        ),
-        InstrumentAny::OptionContract(option) => {
-            let instrument_type = match option.option_kind {
-                OptionKind::Call => KiteInstrumentType::CallOption,
-                OptionKind::Put => KiteInstrumentType::PutOption,
-            };
-            derivative_order_charges(
-                instrument_type,
-                instrument.id().venue.as_str(),
-                transaction_type,
-                turnover,
-            )
+    let market = ExecutionMarket::from_instrument(instrument)
+        .ok_or(KiteChargesError::UnsupportedInstrument)?;
+    match market {
+        ExecutionMarket::Equity(venue) => {
+            equity_order_charges(venue, equity_product, transaction_type, turnover)
         }
-        _ => Err(KiteChargesError::UnsupportedInstrument),
+        ExecutionMarket::Derivative(venue) => {
+            let instrument_type = derivative_instrument_type(instrument)
+                .ok_or(KiteChargesError::UnsupportedInstrument)?;
+            derivative_charges(instrument_type, venue, transaction_type, turnover)
+        }
     }
 }
 
-fn validate_product(
-    instrument: &InstrumentAny,
-    product: KiteProduct,
-) -> Result<(), KiteChargesError> {
-    match (instrument, product) {
-        (InstrumentAny::Equity(_), KiteProduct::CashAndCarry | KiteProduct::Intraday)
-        | (
-            InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_),
-            KiteProduct::Intraday | KiteProduct::Normal,
-        ) => Ok(()),
-        (
-            InstrumentAny::Equity(_)
-            | InstrumentAny::FuturesContract(_)
-            | InstrumentAny::OptionContract(_),
-            product,
-        ) => Err(KiteChargesError::UnsupportedProduct(product)),
-        _ => Err(KiteChargesError::UnsupportedInstrument),
+fn derivative_instrument_type(instrument: &InstrumentAny) -> Option<KiteInstrumentType> {
+    match instrument {
+        InstrumentAny::FuturesContract(_) => Some(KiteInstrumentType::Future),
+        InstrumentAny::OptionContract(option) => match option.option_kind {
+            OptionKind::Call => Some(KiteInstrumentType::CallOption),
+            OptionKind::Put => Some(KiteInstrumentType::PutOption),
+        },
+        _ => None,
     }
 }
 
@@ -482,42 +479,42 @@ mod tests {
     use nautilus_model::types::{Currency, Price, Quantity};
     use rust_decimal::{Decimal, dec};
 
-    use crate::common::consts::{VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
+    use crate::common::consts::{VENUE_BFO, VENUE_NFO};
     use crate::execution::charges::{
         KiteChargeBreakdown, KiteChargesError, KiteCommissionTracker, KiteFeeModel,
         KiteFeeModelError, KiteGstBreakdown, derivative_order_charges, equity_order_charges,
         fill_commission,
     };
-    use crate::execution::models::{KiteProduct, KiteTransactionType};
+    use crate::execution::models::{EquityProduct, EquityVenue, KiteProduct, KiteTransactionType};
     use crate::http::models::KiteInstrumentType;
 
     #[test]
     fn calculates_nse_equity_charges() {
         let turnover = dec!(100_000);
         let delivery_buy = equity_order_charges(
-            VENUE_NSE,
-            KiteProduct::CashAndCarry,
+            EquityVenue::Nse,
+            EquityProduct::CashAndCarry,
             KiteTransactionType::Buy,
             turnover,
         )
         .unwrap();
         let intraday_sell = equity_order_charges(
-            VENUE_NSE,
-            KiteProduct::Intraday,
+            EquityVenue::Nse,
+            EquityProduct::Intraday,
             KiteTransactionType::Sell,
             turnover,
         )
         .unwrap();
         let delivery_sell = equity_order_charges(
-            VENUE_NSE,
-            KiteProduct::CashAndCarry,
+            EquityVenue::Nse,
+            EquityProduct::CashAndCarry,
             KiteTransactionType::Sell,
             turnover,
         )
         .unwrap();
         let intraday_buy = equity_order_charges(
-            VENUE_NSE,
-            KiteProduct::Intraday,
+            EquityVenue::Nse,
+            EquityProduct::Intraday,
             KiteTransactionType::Buy,
             turnover,
         )
@@ -597,8 +594,8 @@ mod tests {
         );
         assert_eq!(
             equity_order_charges(
-                VENUE_NSE,
-                KiteProduct::CashAndCarry,
+                EquityVenue::Nse,
+                EquityProduct::CashAndCarry,
                 KiteTransactionType::Buy,
                 Decimal::ZERO,
             )
@@ -608,20 +605,15 @@ mod tests {
         );
         assert!(matches!(
             equity_order_charges(
-                VENUE_NSE,
-                KiteProduct::CashAndCarry,
+                EquityVenue::Nse,
+                EquityProduct::CashAndCarry,
                 KiteTransactionType::Buy,
                 Decimal::NEGATIVE_ONE,
             ),
             Err(KiteChargesError::NegativeTurnover)
         ));
         assert!(matches!(
-            equity_order_charges(
-                VENUE_NSE,
-                KiteProduct::Normal,
-                KiteTransactionType::Buy,
-                turnover,
-            ),
+            KiteFeeModel::new(KiteProduct::Normal),
             Err(KiteChargesError::UnsupportedProduct(KiteProduct::Normal))
         ));
     }
@@ -630,8 +622,8 @@ mod tests {
     fn calculates_bse_equity_charges() {
         assert_eq!(
             equity_order_charges(
-                VENUE_BSE,
-                KiteProduct::CashAndCarry,
+                EquityVenue::Bse,
+                EquityProduct::CashAndCarry,
                 KiteTransactionType::Buy,
                 dec!(100_000),
             )
@@ -846,8 +838,8 @@ mod tests {
         let client_order_id = ClientOrderId::from("O-001");
         let charges = |turnover| {
             equity_order_charges(
-                VENUE_NSE,
-                KiteProduct::Intraday,
+                EquityVenue::Nse,
+                EquityProduct::Intraday,
                 KiteTransactionType::Buy,
                 turnover,
             )

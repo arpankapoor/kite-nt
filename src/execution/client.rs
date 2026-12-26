@@ -34,15 +34,12 @@ use rust_decimal::Decimal;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::common::consts::{
-    CLIENT_TASK_ABORT_TIMEOUT, CLIENT_TASK_GRACEFUL_TIMEOUT, VENUE_BFO, VENUE_BSE, VENUE_NFO,
-    VENUE_NSE,
-};
+use crate::common::consts::{CLIENT_TASK_ABORT_TIMEOUT, CLIENT_TASK_GRACEFUL_TIMEOUT};
 use crate::common::parse::parse_instrument_id;
 use crate::config::KiteExecutionClientConfig;
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{
-    KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KiteProduct, KiteTradeRecord,
+    ExecutionMarket, KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KiteTradeRecord,
 };
 use crate::execution::parse::{
     parse_account_state, parse_fill_report, parse_holding_status_report, parse_kite_product,
@@ -385,10 +382,7 @@ impl ExecutionClient for KiteExecutionClient {
     }
 
     fn handles_order_venue(&self, venue: Venue) -> bool {
-        matches!(
-            venue.as_str(),
-            VENUE_NSE | VENUE_BSE | VENUE_NFO | VENUE_BFO
-        )
+        ExecutionMarket::parse_exchange(venue.as_str()).is_some()
     }
 
     fn generate_account_state(
@@ -1017,21 +1011,12 @@ fn reconcile_fills(
 
 fn validate_fill_scope(trade: &KiteTradeRecord) -> Result<(), KiteChargesError> {
     // Check venue and product before lookup because unsupported instruments may be unloaded.
-    let supported = match trade.exchange.as_str() {
-        VENUE_NSE | VENUE_BSE => matches!(
-            trade.product,
-            KiteProduct::CashAndCarry | KiteProduct::Intraday
-        ),
-        VENUE_NFO | VENUE_BFO => {
-            matches!(trade.product, KiteProduct::Intraday | KiteProduct::Normal)
-        }
-        _ => return Err(KiteChargesError::UnsupportedInstrument),
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(KiteChargesError::UnsupportedProduct(trade.product))
-    }
+    let market = ExecutionMarket::parse_exchange(&trade.exchange)
+        .ok_or(KiteChargesError::UnsupportedInstrument)?;
+    market
+        .with_product(trade.product)
+        .map(|_| ())
+        .ok_or(KiteChargesError::UnsupportedProduct(trade.product))
 }
 
 fn merge_position_report(
