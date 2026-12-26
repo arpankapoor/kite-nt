@@ -6,3 +6,4 @@ pub(crate) mod client;
 /// Kite order, trade, and request models.
 pub mod models;
 pub(crate) mod parse;
+pub(crate) mod reconcile;
