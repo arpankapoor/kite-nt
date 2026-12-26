@@ -8,7 +8,7 @@ pub(crate) fn api_url(path: &str) -> Url {
     join_url(API_ROOT, path)
 }
 
-pub(crate) fn join_login_url(path: &str) -> Url {
+pub(crate) fn login_page_url(path: &str) -> Url {
     join_url(LOGIN_ROOT, path)
 }
 

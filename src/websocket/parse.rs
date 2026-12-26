@@ -14,7 +14,7 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::common::parse::{instrument_price, instrument_quantity};
+use crate::common::parse::{quantize_price, quantize_quantity};
 use crate::data_types::{KiteOpenInterest, supports_open_interest};
 use crate::websocket::messages::{
     KiteDepthLevel, KiteFullQuote, KiteIndexFullQuote, KiteIndexQuote, KiteLtp, KiteMarketData,
@@ -239,7 +239,7 @@ fn parse_index_price(
         }
         KiteMarketData::Quote(_) | KiteMarketData::Full(_) => return Ok(None),
     };
-    let value = instrument_price(last_price, instrument)?;
+    let value = quantize_price(last_price, instrument)?;
     let ts_event = exchange_timestamp
         .copied()
         .map(UnixNanos::from)
@@ -264,10 +264,10 @@ fn parse_quote_tick(
     let Some(offer) = quote.offers.iter().find(|level| level.quantity != 0) else {
         return Ok(None);
     };
-    let bid_price = instrument_price(bid.price, instrument)?;
-    let ask_price = instrument_price(offer.price, instrument)?;
-    let bid_size = instrument_quantity(Decimal::from(bid.quantity), instrument)?;
-    let ask_size = instrument_quantity(Decimal::from(offer.quantity), instrument)?;
+    let bid_price = quantize_price(bid.price, instrument)?;
+    let ask_price = quantize_price(offer.price, instrument)?;
+    let bid_size = quantize_quantity(Decimal::from(bid.quantity), instrument)?;
+    let ask_size = quantize_quantity(Decimal::from(offer.quantity), instrument)?;
     let ts_event = quote
         .exchange_timestamp
         .map(UnixNanos::from)
@@ -471,8 +471,8 @@ fn parse_book_side(
     for level in levels.iter().filter(|level| level.quantity != 0) {
         orders.push(BookOrder::new(
             side,
-            instrument_price(level.price, instrument)?,
-            instrument_quantity(Decimal::from(level.quantity), instrument)?,
+            quantize_price(level.price, instrument)?,
+            quantize_quantity(Decimal::from(level.quantity), instrument)?,
             0,
         ));
         counts.push(u32::from(level.orders));

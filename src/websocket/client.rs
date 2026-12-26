@@ -9,9 +9,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::credential::KiteSessionCredentials;
 use crate::websocket::handler::{KiteWsCommand, KiteWsFeedHandler};
-use crate::websocket::messages::{
-    KiteWebSocketMode, KiteWsDataEvent, KiteWsExecutionEvent, KiteWsFrame,
-};
+use crate::websocket::messages::{KiteWsDataEvent, KiteWsExecutionEvent, KiteWsFrame, KiteWsMode};
 
 /// Failure while starting or controlling the shared Kite WebSocket client.
 #[derive(Debug, Error)]
@@ -118,11 +116,7 @@ impl KiteWsClient {
     }
 
     /// Changes the WebSocket packet mode for the supplied tokens.
-    pub fn set_mode(
-        &self,
-        mode: KiteWebSocketMode,
-        tokens: Vec<u32>,
-    ) -> Result<(), KiteWsClientError> {
+    pub fn set_mode(&self, mode: KiteWsMode, tokens: Vec<u32>) -> Result<(), KiteWsClientError> {
         self.send(KiteWsCommand::SetMode { mode, tokens })
     }
 

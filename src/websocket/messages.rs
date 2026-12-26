@@ -16,7 +16,7 @@ use crate::execution::models::KiteOrderUpdate;
 /// Subscription modes supported by the Kite WebSocket API.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, VariantArray)]
 #[serde(rename_all = "lowercase")]
-pub enum KiteWebSocketMode {
+pub enum KiteWsMode {
     /// Last traded price only.
     Ltp,
     /// Quote fields excluding market depth.
@@ -247,7 +247,7 @@ pub(crate) enum KiteWsTextMessage {
 pub(crate) enum KiteWsRequest {
     Subscribe(Vec<u32>),
     Unsubscribe(Vec<u32>),
-    Mode(KiteWebSocketMode, Vec<u32>),
+    Mode(KiteWsMode, Vec<u32>),
 }
 
 #[cfg(test)]
@@ -256,7 +256,7 @@ mod tests {
 
     use crate::common::consts::VENUE_NSE;
     use crate::execution::models::{KiteOrderType, KiteProduct};
-    use crate::websocket::messages::{KiteWebSocketMode, KiteWsRequest, KiteWsTextMessage};
+    use crate::websocket::messages::{KiteWsMode, KiteWsRequest, KiteWsTextMessage};
 
     #[test]
     fn serializes_subscription_requests() {
@@ -273,8 +273,7 @@ mod tests {
     #[test]
     fn serializes_mode_request() {
         assert_eq!(
-            serde_json::to_value(KiteWsRequest::Mode(KiteWebSocketMode::Full, vec![408_065]))
-                .unwrap(),
+            serde_json::to_value(KiteWsRequest::Mode(KiteWsMode::Full, vec![408_065])).unwrap(),
             json!({"a": "mode", "v": ["full", [408_065]]}),
         );
     }

@@ -14,8 +14,7 @@ use rust_decimal::Decimal;
 use crate::common::parse::{india_date, parse_instrument_id};
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{ExecutionMarket, KiteTradeRecord};
-use crate::execution::parse::parse_fill_report;
-use crate::execution::parse::parse_tagged_order_report;
+use crate::execution::parse::{find_tagged_order_report, parse_fill_report};
 use crate::http::client::KiteHttpClient;
 
 pub(super) fn reconcile_fills(
@@ -44,7 +43,7 @@ pub(super) fn reconcile_fills(
 
         // Kite includes trades placed outside Nautilus, such as manual MTF orders.
         // One of those trades should not hide supported fills in an account-wide report.
-        if let Err(error) = validate_fill_scope(&trade) {
+        if let Err(error) = check_fill_scope(&trade) {
             if cmd.instrument_id.is_some() || cmd.venue_order_id.is_some() {
                 // An empty report would hide why the requested fill is missing.
                 return Err(error).with_context(|| {
@@ -106,7 +105,7 @@ pub(super) async fn lookup_tagged_order(
 
     let day = india_date(jiff::Timestamp::now());
     let orders = http_client.get_orders().await?;
-    let report = parse_tagged_order_report(&orders, order, instrument, account_id, ts_init)?;
+    let report = find_tagged_order_report(&orders, order, instrument, account_id, ts_init)?;
     if report.is_none() {
         // A request spanning midnight in India may have returned the next day's order book.
         let submitted = order
@@ -181,7 +180,7 @@ fn build_fill_report(
     .context("failed to parse Kite fill")
 }
 
-fn validate_fill_scope(trade: &KiteTradeRecord) -> Result<(), KiteChargesError> {
+fn check_fill_scope(trade: &KiteTradeRecord) -> Result<(), KiteChargesError> {
     // Check venue and product before lookup because unsupported instruments may be unloaded.
     let market = ExecutionMarket::parse_exchange(&trade.exchange)
         .ok_or(KiteChargesError::UnsupportedInstrument)?;

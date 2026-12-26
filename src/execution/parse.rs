@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::common::consts::INDIA_TIME_ZONE;
-use crate::common::parse::{instrument_price, instrument_quantity};
+use crate::common::parse::{quantize_price, quantize_quantity};
 use crate::execution::models::{
     ExecutionMarket, KITE_PRODUCT_PARAM, KiteModifyOrderRequest, KiteOrderRecord, KiteOrderStatus,
     KiteOrderType, KiteOrderUpdate, KitePlaceOrderRequest, KiteProduct, KiteTradeRecord,
@@ -88,7 +88,7 @@ pub(crate) fn parse_account_state(
 ///
 /// Uniqueness is checked before filtering by instrument so a duplicate tag cannot hide a second
 /// order on another instrument.
-pub(super) fn parse_tagged_order_report(
+pub(super) fn find_tagged_order_report(
     orders: &[KiteOrderRecord],
     order: &OrderAny,
     instrument: &InstrumentAny,
@@ -247,8 +247,8 @@ fn parse_order_report(
         snapshot.order_type.into(),
         snapshot.validity.into(),
         parse_order_status(snapshot.status, snapshot.filled_quantity)?,
-        instrument_quantity(Decimal::from(snapshot.quantity), instrument)?,
-        instrument_quantity(Decimal::from(snapshot.filled_quantity), instrument)?,
+        quantize_quantity(Decimal::from(snapshot.quantity), instrument)?,
+        quantize_quantity(Decimal::from(snapshot.filled_quantity), instrument)?,
         ts_accepted,
         ts_last,
         ts_init,
@@ -256,16 +256,16 @@ fn parse_order_report(
     );
 
     if !snapshot.price.is_zero() {
-        report = report.with_price(instrument_price(snapshot.price, instrument)?);
+        report = report.with_price(quantize_price(snapshot.price, instrument)?);
     }
     if !snapshot.trigger_price.is_zero() {
-        report = report.with_trigger_price(instrument_price(snapshot.trigger_price, instrument)?);
+        report = report.with_trigger_price(quantize_price(snapshot.trigger_price, instrument)?);
     }
     if !snapshot.average_price.is_zero() {
         report = report.with_avg_px(snapshot.average_price);
     }
     if snapshot.disclosed_quantity > 0 {
-        report = report.with_display_qty(instrument_quantity(
+        report = report.with_display_qty(quantize_quantity(
             Decimal::from(snapshot.disclosed_quantity),
             instrument,
         )?);
@@ -303,8 +303,8 @@ pub(crate) fn parse_fill_report(
         VenueOrderId::new_checked(&trade.order_id)?,
         TradeId::new_checked(&trade.trade_id)?,
         trade.transaction_type.into(),
-        instrument_quantity(Decimal::from(trade.quantity), instrument)?,
-        instrument_price(trade.average_price, instrument)?,
+        quantize_quantity(Decimal::from(trade.quantity), instrument)?,
+        quantize_price(trade.average_price, instrument)?,
         commission,
         LiquiditySide::NoLiquiditySide,
         client_order_id,
@@ -368,7 +368,7 @@ fn kite_order_tag(client_order_id: ClientOrderId) -> String {
     hex::encode(digest.split_at(10).0)
 }
 
-pub(crate) fn parse_place_order_request(
+pub(crate) fn build_place_order_request(
     order: &OrderAny,
     instrument: &InstrumentAny,
     product: KiteProduct,
@@ -461,7 +461,7 @@ pub(crate) fn parse_place_order_request(
     })
 }
 
-pub(crate) fn parse_kite_product(
+pub(crate) fn parse_order_product_param(
     params: Option<&Params>,
 ) -> Result<KiteProduct, KiteExecutionParseError> {
     match params.and_then(|params| params.get_str(KITE_PRODUCT_PARAM)) {
@@ -484,7 +484,7 @@ pub(crate) fn parse_kite_product(
     }
 }
 
-pub(crate) fn parse_modify_order_request(
+pub(crate) fn build_modify_order_request(
     cmd: &ModifyOrder,
     instrument: &InstrumentAny,
 ) -> Result<KiteModifyOrderRequest, KiteExecutionParseError> {
@@ -532,7 +532,7 @@ fn parse_position(
         account_id,
         instrument.id(),
         side,
-        instrument_quantity(quantity, instrument)?,
+        quantize_quantity(quantity, instrument)?,
         ts_init,
         ts_init,
         None,
@@ -714,9 +714,9 @@ mod tests {
         KiteTradeRecord,
     };
     use crate::execution::parse::{
-        KiteExecutionParseError, kite_order_tag, parse_account_state, parse_fill_report,
-        parse_holding_status_report, parse_order_status_report, parse_order_update_report,
-        parse_place_order_request, parse_position_status_report, parse_tagged_order_report,
+        KiteExecutionParseError, build_place_order_request, find_tagged_order_report,
+        kite_order_tag, parse_account_state, parse_fill_report, parse_holding_status_report,
+        parse_order_status_report, parse_order_update_report, parse_position_status_report,
     };
     use crate::http::models::{
         KiteAvailableMargins, KiteHolding, KitePosition, KiteSegmentMargins, KiteUserMargins,
@@ -860,7 +860,7 @@ mod tests {
             .price(Price::from("421.00"))
             .build();
         let lookup = |rows: &[KiteOrderRecord]| {
-            parse_tagged_order_report(rows, &order, &instrument, "KITE-001".into(), 1.into())
+            find_tagged_order_report(rows, &order, &instrument, "KITE-001".into(), 1.into())
         };
         let mut row: KiteOrderRecord = serde_json::from_value(order_json()).unwrap();
         assert!(lookup(std::slice::from_ref(&row)).unwrap().is_none());
@@ -898,7 +898,7 @@ mod tests {
             .time_in_force(TimeInForce::Day)
             .build();
         let ts_submission = UnixNanos::from(61 * NANOSECONDS_IN_MINUTE);
-        let request = parse_place_order_request(
+        let request = build_place_order_request(
             &market_order,
             &instrument,
             KiteProduct::Intraday,
@@ -921,7 +921,7 @@ mod tests {
             .ts_init(UnixNanos::from(NANOSECONDS_IN_MINUTE))
             .expire_time(UnixNanos::from(121 * NANOSECONDS_IN_MINUTE))
             .build();
-        let request = parse_place_order_request(
+        let request = build_place_order_request(
             &ttl_order,
             &instrument,
             KiteProduct::Intraday,
@@ -937,7 +937,7 @@ mod tests {
         assert_eq!(request.validity_ttl, Some(60));
         assert_eq!(request.market_protection, None);
 
-        let error = parse_place_order_request(
+        let error = build_place_order_request(
             &market_order,
             &instrument,
             KiteProduct::Normal,
@@ -968,7 +968,7 @@ mod tests {
         };
 
         assert!(
-            parse_place_order_request(
+            build_place_order_request(
                 &order(75),
                 &instrument,
                 KiteProduct::CashAndCarry,
@@ -977,7 +977,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            parse_place_order_request(
+            build_place_order_request(
                 &order(76),
                 &instrument,
                 KiteProduct::Normal,
@@ -986,7 +986,7 @@ mod tests {
             .is_err()
         );
 
-        let request = parse_place_order_request(
+        let request = build_place_order_request(
             &order(75),
             &instrument,
             KiteProduct::Normal,

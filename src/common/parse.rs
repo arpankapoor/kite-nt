@@ -22,7 +22,7 @@ pub(crate) fn parse_instrument_id(
     ))
 }
 
-pub(crate) fn instrument_price<I: Instrument>(
+pub(crate) fn quantize_price<I: Instrument>(
     value: Decimal,
     instrument: &I,
 ) -> CorrectnessResult<Price> {
@@ -33,7 +33,7 @@ pub(crate) fn instrument_price<I: Instrument>(
     Price::from_decimal_dp(value, instrument.price_precision())
 }
 
-pub(crate) fn instrument_quantity<I: Instrument>(
+pub(crate) fn quantize_quantity<I: Instrument>(
     value: Decimal,
     instrument: &I,
 ) -> CorrectnessResult<Quantity> {

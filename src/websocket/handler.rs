@@ -15,8 +15,8 @@ use crate::credential::KiteSessionCredentials;
 use crate::urls::websocket_url;
 use crate::websocket::client::KiteWsClientError;
 use crate::websocket::messages::{
-    KiteWebSocketMode, KiteWsDataEvent, KiteWsExecutionEvent, KiteWsFrame, KiteWsFrameKind,
-    KiteWsMessage, KiteWsRequest,
+    KiteWsDataEvent, KiteWsExecutionEvent, KiteWsFrame, KiteWsFrameKind, KiteWsMessage, KiteWsMode,
+    KiteWsRequest,
 };
 use crate::websocket::parse::parse_frame;
 
@@ -43,10 +43,7 @@ pub(crate) enum KiteWsCommand {
     DisconnectExecution(tokio::sync::oneshot::Sender<()>),
     Subscribe(Vec<u32>),
     Unsubscribe(Vec<u32>),
-    SetMode {
-        mode: KiteWebSocketMode,
-        tokens: Vec<u32>,
-    },
+    SetMode { mode: KiteWsMode, tokens: Vec<u32> },
 }
 
 pub(crate) struct KiteWsFeedHandler {
@@ -57,7 +54,7 @@ pub(crate) struct KiteWsFeedHandler {
     raw_rx: Option<tokio::sync::mpsc::UnboundedReceiver<KiteWsFrame>>,
     data_tx: Option<tokio::sync::mpsc::UnboundedSender<KiteWsDataEvent>>,
     execution_tx: Option<tokio::sync::mpsc::UnboundedSender<KiteWsExecutionEvent>>,
-    subscriptions: HashMap<u32, KiteWebSocketMode>,
+    subscriptions: HashMap<u32, KiteWsMode>,
 }
 
 impl KiteWsFeedHandler {
@@ -310,7 +307,7 @@ impl KiteWsFeedHandler {
             .into_iter()
             .filter(|token| match self.subscriptions.entry(*token) {
                 Entry::Vacant(entry) => {
-                    entry.insert(KiteWebSocketMode::Quote);
+                    entry.insert(KiteWsMode::Quote);
                     true
                 }
                 Entry::Occupied(_) => false,
@@ -331,7 +328,7 @@ impl KiteWsFeedHandler {
         }
     }
 
-    async fn set_mode(&mut self, mode: KiteWebSocketMode, tokens: Vec<u32>) {
+    async fn set_mode(&mut self, mode: KiteWsMode, tokens: Vec<u32>) {
         let tokens = tokens
             .into_iter()
             .filter(|token| {
@@ -364,7 +361,7 @@ impl KiteWsFeedHandler {
             return;
         }
 
-        for &mode in KiteWebSocketMode::VARIANTS {
+        for &mode in KiteWsMode::VARIANTS {
             let tokens = self
                 .subscriptions
                 .iter()

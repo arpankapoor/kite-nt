@@ -24,7 +24,7 @@ use crate::common::consts::{
     INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO,
     VENUE_NSE,
 };
-use crate::common::parse::{instrument_price, instrument_quantity, parse_instrument_id};
+use crate::common::parse::{parse_instrument_id, quantize_price, quantize_quantity};
 use crate::data_types::{KiteHistoricalData, KiteHistoricalOpenInterest, supports_open_interest};
 use crate::http::models::{
     KiteCandleInterval, KiteHistoricalCandle, KiteInstrument, KiteInstrumentCsv, KiteInstrumentType,
@@ -169,11 +169,11 @@ fn parse_historical_candle(
     timestamp: UnixNanos,
     ts_init: UnixNanos,
 ) -> Result<Bar, HistoricalCandleError> {
-    let open = instrument_price(candle.open, instrument)?;
-    let high = instrument_price(candle.high, instrument)?;
-    let low = instrument_price(candle.low, instrument)?;
-    let close = instrument_price(candle.close, instrument)?;
-    let volume = instrument_quantity(Decimal::from(candle.volume), instrument)?;
+    let open = quantize_price(candle.open, instrument)?;
+    let high = quantize_price(candle.high, instrument)?;
+    let low = quantize_price(candle.low, instrument)?;
+    let close = quantize_price(candle.close, instrument)?;
+    let volume = quantize_quantity(Decimal::from(candle.volume), instrument)?;
     Bar::new_checked(bar_type, open, high, low, close, volume, timestamp, ts_init).map_err(
         |source| {
             InvalidHistoricalCandle {

@@ -15,7 +15,7 @@ use crate::common::consts::{
 use crate::credential::{KiteAccessToken, KiteApiKey, KiteApiSecret, KiteRequestToken};
 use crate::http::error::KiteApiError;
 use crate::http::response::{KiteResponseError, KiteStatusError, decode, ensure_success};
-use crate::urls::{api_url, join_login_url};
+use crate::urls::{api_url, login_page_url};
 
 const CONNECT_LOGIN_PATH: &str = "/connect/login";
 const TOKEN_EXCHANGE_PATH: &str = "/session/token";
@@ -29,7 +29,7 @@ pub enum KiteTokenExchangeError {
 
     /// Nautilus HTTP client failure.
     #[error(transparent)]
-    Client(#[from] HttpClientError),
+    Transport(#[from] HttpClientError),
 
     /// Structured error returned by Kite Connect.
     #[error(transparent)]
@@ -67,7 +67,7 @@ impl From<KiteResponseError> for KiteTokenExchangeError {
 ///
 /// [login flow]: https://kite.trade/docs/connect/v3/user/#login-flow
 pub fn login_url(api_key: &KiteApiKey) -> Url {
-    let mut url = join_login_url(CONNECT_LOGIN_PATH);
+    let mut url = login_page_url(CONNECT_LOGIN_PATH);
     url.query_pairs_mut()
         .append_pair("api_key", api_key.expose_secret())
         .append_pair("v", KITE_VERSION);

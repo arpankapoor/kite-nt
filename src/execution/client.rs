@@ -38,14 +38,14 @@ use crate::execution::models::{
     ExecutionMarket, KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KitePlaceOrderRequest,
 };
 use crate::execution::parse::{
-    KiteExecutionParseError, parse_account_state, parse_holding_status_report, parse_kite_product,
-    parse_modify_order_request, parse_order_status_report, parse_order_update_report,
-    parse_place_order_request, parse_position_status_report,
+    KiteExecutionParseError, build_modify_order_request, build_place_order_request,
+    parse_account_state, parse_holding_status_report, parse_order_product_param,
+    parse_order_status_report, parse_order_update_report, parse_position_status_report,
 };
 use crate::execution::reconcile::{
     build_order_fills, instruments_get, lookup_tagged_order, merge_position_report, reconcile_fills,
 };
-use crate::http::client::{KiteCommandError, KiteHttpClient};
+use crate::http::client::{KiteHttpClient, KiteOrderCommandError};
 use crate::http::error::KiteException;
 use crate::http::models::{KiteHolding, KitePositions, KiteUserMargins};
 use crate::instruments::{
@@ -656,7 +656,7 @@ impl ExecutionClient for KiteExecutionClient {
             );
             return Ok(());
         };
-        let request = match parse_modify_order_request(&cmd, instrument) {
+        let request = match build_modify_order_request(&cmd, instrument) {
             Ok(request) => request,
             Err(error) => {
                 self.emitter.emit_order_modify_denied(
@@ -929,10 +929,10 @@ fn validate_order(
         });
     };
     let product =
-        parse_kite_product(params).map_err(|error| OrderDeniedReason::ValidationFailed {
+        parse_order_product_param(params).map_err(|error| OrderDeniedReason::ValidationFailed {
             detail: error.to_string(),
         })?;
-    parse_place_order_request(order, instrument, product, ts_init)
+    build_place_order_request(order, instrument, product, ts_init)
         .map_err(|error| order_denied_reason(order, error))
 }
 
@@ -1004,20 +1004,20 @@ fn emit_account_state(
     )
 }
 
-fn classify_command_failure(error: &KiteCommandError) -> CommandFailure {
+fn classify_command_failure(error: &KiteOrderCommandError) -> CommandFailure {
     match error {
-        KiteCommandError::Form(_) => CommandFailure::not_sent(error.to_string()),
-        KiteCommandError::Api(api)
+        KiteOrderCommandError::Form(_) => CommandFailure::not_sent(error.to_string()),
+        KiteOrderCommandError::Api(api)
             if api.status < 500
                 && api.status != 429
                 && api.error_type != KiteException::Network =>
         {
             CommandFailure::venue_rejected(api.message.clone())
         }
-        KiteCommandError::Api(_)
-        | KiteCommandError::Client(_)
-        | KiteCommandError::HttpStatus(_)
-        | KiteCommandError::Json(_) => CommandFailure::ambiguous(error.to_string()),
+        KiteOrderCommandError::Api(_)
+        | KiteOrderCommandError::Transport(_)
+        | KiteOrderCommandError::HttpStatus(_)
+        | KiteOrderCommandError::Json(_) => CommandFailure::ambiguous(error.to_string()),
     }
 }
 

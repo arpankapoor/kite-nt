@@ -62,7 +62,7 @@ pub struct KiteApiError {
 pub enum KiteHttpError {
     /// Nautilus HTTP client failure.
     #[error(transparent)]
-    Client(#[from] HttpClientError),
+    Transport(#[from] HttpClientError),
 
     /// JSON response decoding failure.
     #[error(transparent)]

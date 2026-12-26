@@ -66,14 +66,14 @@ const READ_OPERATION_NAME: &str = "Kite read request";
 
 /// Failure while sending an order command to Kite Connect.
 #[derive(Debug, Error)]
-pub enum KiteCommandError {
+pub enum KiteOrderCommandError {
     /// Form request encoding failure.
     #[error(transparent)]
     Form(#[from] serde_urlencoded::ser::Error),
 
     /// Nautilus HTTP client failure.
     #[error(transparent)]
-    Client(#[from] HttpClientError),
+    Transport(#[from] HttpClientError),
 
     /// Structured error returned by Kite Connect.
     #[error(transparent)]
@@ -117,7 +117,7 @@ pub enum KiteHistoricalCandlesError {
 #[derive(Debug, Error)]
 enum KiteRawError {
     #[error(transparent)]
-    Client(#[from] HttpClientError),
+    Transport(#[from] HttpClientError),
 
     #[error(transparent)]
     Api(#[from] KiteApiError),
@@ -136,7 +136,7 @@ impl From<KiteResponseError> for KiteHttpError {
     }
 }
 
-impl From<KiteResponseError> for KiteCommandError {
+impl From<KiteResponseError> for KiteOrderCommandError {
     fn from(error: KiteResponseError) -> Self {
         match error {
             KiteResponseError::Json(error) => Self::Json(error),
@@ -158,17 +158,17 @@ impl From<KiteStatusError> for KiteRawError {
 impl From<KiteRawError> for KiteHttpError {
     fn from(error: KiteRawError) -> Self {
         match error {
-            KiteRawError::Client(error) => Self::Client(error),
+            KiteRawError::Transport(error) => Self::Transport(error),
             KiteRawError::Api(error) => Self::Api(error),
             KiteRawError::HttpStatus(status) => Self::HttpStatus(status),
         }
     }
 }
 
-impl From<KiteRawError> for KiteCommandError {
+impl From<KiteRawError> for KiteOrderCommandError {
     fn from(error: KiteRawError) -> Self {
         match error {
-            KiteRawError::Client(error) => Self::Client(error),
+            KiteRawError::Transport(error) => Self::Transport(error),
             KiteRawError::Api(error) => Self::Api(error),
             KiteRawError::HttpStatus(status) => Self::HttpStatus(status),
         }
@@ -484,7 +484,7 @@ impl KiteHttpClient {
         &self,
         variety: KiteOrderVariety,
         request: &KitePlaceOrderRequest,
-    ) -> Result<KitePlaceOrderData, KiteCommandError> {
+    ) -> Result<KitePlaceOrderData, KiteOrderCommandError> {
         let path = format!("{ORDERS_PATH}/{}", variety.as_str());
         self.send_form_request(HttpMethod::POST, &path, request)
             .await
@@ -498,7 +498,7 @@ impl KiteHttpClient {
         variety: KiteOrderVariety,
         order_id: &str,
         request: &KiteModifyOrderRequest,
-    ) -> Result<String, KiteCommandError> {
+    ) -> Result<String, KiteOrderCommandError> {
         let path = format!("{ORDERS_PATH}/{}/{order_id}", variety.as_str());
         let data: KiteOrderIdData = self
             .send_form_request(HttpMethod::PUT, &path, request)
@@ -517,7 +517,7 @@ impl KiteHttpClient {
         variety: KiteOrderVariety,
         order_id: &str,
         parent_order_id: Option<&str>,
-    ) -> Result<String, KiteCommandError> {
+    ) -> Result<String, KiteOrderCommandError> {
         let path = format!("{ORDERS_PATH}/{}/{order_id}", variety.as_str());
         let data: KiteOrderIdData = match parent_order_id {
             Some(parent_order_id) => {
@@ -650,7 +650,7 @@ impl KiteHttpClient {
         method: HttpMethod,
         path: &str,
         form: &F,
-    ) -> Result<T, KiteCommandError>
+    ) -> Result<T, KiteOrderCommandError>
     where
         T: DeserializeOwned,
         F: Serialize,
@@ -701,7 +701,7 @@ impl KiteHttpClient {
         method: HttpMethod,
         path: &str,
         body: Option<KiteHttpRequestBody<'_>>,
-    ) -> Result<T, KiteCommandError>
+    ) -> Result<T, KiteOrderCommandError>
     where
         T: DeserializeOwned,
     {

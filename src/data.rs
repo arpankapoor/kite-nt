@@ -36,7 +36,7 @@ use crate::instruments::{
     validate_loaded_instruments,
 };
 use crate::websocket::client::{KiteWsClient, KiteWsClientError};
-use crate::websocket::messages::{KiteMarketData, KiteWebSocketMode, KiteWsDataEvent};
+use crate::websocket::messages::{KiteMarketData, KiteWsDataEvent, KiteWsMode};
 use crate::websocket::parse::{KiteMarketDataSelection, normalize_selected_market_data};
 
 /// Loaded instrument paired with its already-parsed Kite WebSocket token.
@@ -170,7 +170,7 @@ impl KiteDataClient {
         Ok(())
     }
 
-    fn kite_index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
+    fn index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
         let entry = self.loaded_instrument(instrument_id)?;
         if !matches!(entry.instrument, InstrumentAny::IndexInstrument(_)) {
             return Err(CorrectnessError::PredicateViolation {
@@ -182,7 +182,7 @@ impl KiteDataClient {
         Ok(entry.token)
     }
 
-    fn kite_non_index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
+    fn non_index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
         let entry = self.loaded_instrument(instrument_id)?;
         if matches!(entry.instrument, InstrumentAny::IndexInstrument(_)) {
             return Err(CorrectnessError::PredicateViolation {
@@ -232,7 +232,7 @@ impl KiteDataClient {
         instrument_id: InstrumentId,
         update: impl FnOnce(&mut KiteMarketDataSelection),
     ) -> anyhow::Result<()> {
-        let token = self.kite_non_index_token(instrument_id)?;
+        let token = self.non_index_token(instrument_id)?;
         let previous = self.subscriptions.get_cloned(&token).unwrap_or_default();
         let mut updated = previous;
         update(&mut updated);
@@ -267,8 +267,7 @@ impl KiteDataClient {
 
     fn subscribe_full(&self, token: u32) -> Result<(), KiteWsClientError> {
         self.ws_client.subscribe(vec![token])?;
-        self.ws_client
-            .set_mode(KiteWebSocketMode::Full, vec![token])
+        self.ws_client.set_mode(KiteWsMode::Full, vec![token])
     }
 }
 
@@ -420,7 +419,7 @@ impl DataClient for KiteDataClient {
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let token = self.kite_index_token(instrument_id)?;
+            let token = self.index_token(instrument_id)?;
             Ok(self.subscribe_full(token)?)
         })
     }
@@ -447,7 +446,7 @@ impl DataClient for KiteDataClient {
 
     fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let token = self.kite_index_token(instrument_id)?;
+            let token = self.index_token(instrument_id)?;
             Ok(self.ws_client.unsubscribe(vec![token])?)
         })
     }
