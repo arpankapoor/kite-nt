@@ -51,6 +51,12 @@ pub(crate) enum KiteExecutionParseError {
         instrument_id: InstrumentId,
         reason: String,
     },
+
+    #[error("multiple Kite orders match {client_order_id}")]
+    DuplicateOrderTag { client_order_id: ClientOrderId },
+
+    #[error("Kite order identity mismatch for {client_order_id}")]
+    OrderIdentityMismatch { client_order_id: ClientOrderId },
 }
 
 pub(crate) fn parse_account_state(
@@ -76,6 +82,36 @@ pub(crate) fn parse_account_state(
     )?;
 
     Ok((balance, margin))
+}
+
+/// Matches `order`'s hashed tag against the full daily order book, including closed orders.
+///
+/// Uniqueness is checked before filtering by instrument so a duplicate tag cannot hide a second
+/// order on another instrument.
+pub(super) fn parse_tagged_order_report(
+    orders: &[KiteOrderRecord],
+    order: &OrderAny,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> Result<Option<OrderStatusReport>, KiteExecutionParseError> {
+    let client_order_id = order.client_order_id();
+    let tag = kite_order_tag(client_order_id);
+    let mut matches = orders
+        .iter()
+        .filter(|row| row.tag.as_deref() == Some(tag.as_str()));
+    let Some(row) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(KiteExecutionParseError::DuplicateOrderTag { client_order_id });
+    }
+    if row.transaction_type != order.order_side().into()
+        || OrderType::from(row.order_type) != order.order_type()
+    {
+        return Err(KiteExecutionParseError::OrderIdentityMismatch { client_order_id });
+    }
+    parse_order_status_report(row, instrument, account_id, Some(client_order_id), ts_init).map(Some)
 }
 
 /// Common fields borrowed from a REST [`KiteOrderRecord`] or WebSocket [`KiteOrderUpdate`].
@@ -674,12 +710,13 @@ mod tests {
 
     use crate::common::consts::{VENUE_NFO, VENUE_NSE};
     use crate::execution::models::{
-        KiteOrderRecord, KiteOrderType, KiteOrderUpdate, KiteProduct, KiteTradeRecord,
+        KiteOrderRecord, KiteOrderStatus, KiteOrderType, KiteOrderUpdate, KiteProduct,
+        KiteTradeRecord,
     };
     use crate::execution::parse::{
         KiteExecutionParseError, kite_order_tag, parse_account_state, parse_fill_report,
         parse_holding_status_report, parse_order_status_report, parse_order_update_report,
-        parse_place_order_request, parse_position_status_report,
+        parse_place_order_request, parse_position_status_report, parse_tagged_order_report,
     };
     use crate::http::models::{
         KiteAvailableMargins, KiteHolding, KitePosition, KiteSegmentMargins, KiteUserMargins,
@@ -808,6 +845,45 @@ mod tests {
             error,
             KiteExecutionParseError::MissingOrderStatus { order_id }
                 if order_id == "200000000000000"
+        ));
+    }
+
+    #[test]
+    fn recovers_filled_order_by_unique_tag() {
+        let instrument = instrument();
+        let client_order_id = ClientOrderId::from("O-1");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(10))
+            .price(Price::from("421.00"))
+            .build();
+        let lookup = |rows: &[KiteOrderRecord]| {
+            parse_tagged_order_report(rows, &order, &instrument, "KITE-001".into(), 1.into())
+        };
+        let mut row: KiteOrderRecord = serde_json::from_value(order_json()).unwrap();
+        assert!(lookup(std::slice::from_ref(&row)).unwrap().is_none());
+
+        row.tag = Some(kite_order_tag(client_order_id));
+        row.status = KiteOrderStatus::Complete;
+        row.filled_quantity = 10;
+        row.pending_quantity = 0;
+        let report = lookup(std::slice::from_ref(&row)).unwrap().unwrap();
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id.as_str(), row.order_id);
+        assert_eq!(report.order_status, OrderStatus::Filled);
+
+        let mut other = row.clone();
+        other.order_id = "another-order".into();
+        other.trading_symbol = "INFY".into();
+        assert!(matches!(
+            lookup(&[row, other.clone()]),
+            Err(KiteExecutionParseError::DuplicateOrderTag { .. })
+        ));
+        assert!(matches!(
+            lookup(&[other]),
+            Err(KiteExecutionParseError::InstrumentMismatch { .. })
         ));
     }
 

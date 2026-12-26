@@ -33,6 +33,7 @@ use rust_decimal::Decimal;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::common::consts::INDIA_TIME_ZONE;
 use crate::common::parse::parse_instrument_id;
 use crate::common::tasks::{
     combine_disconnect_results, finish_tasks, prepare_tasks, ws_stream_is_running,
@@ -45,7 +46,7 @@ use crate::execution::models::{
 use crate::execution::parse::{
     parse_account_state, parse_fill_report, parse_holding_status_report, parse_kite_product,
     parse_modify_order_request, parse_order_status_report, parse_order_update_report,
-    parse_place_order_request, parse_position_status_report,
+    parse_place_order_request, parse_position_status_report, parse_tagged_order_report,
 };
 use crate::http::client::{KiteCommandError, KiteHttpClient};
 use crate::http::error::KiteException;
@@ -548,13 +549,6 @@ impl ExecutionClient for KiteExecutionClient {
                 .venue_order_id(&cmd.client_order_id)
                 .copied()
         });
-        let Some(venue_order_id) = venue_order_id else {
-            tracing::warn!(
-                client_order_id = %cmd.client_order_id,
-                "Cannot query Kite order without a venue order ID",
-            );
-            return Ok(());
-        };
         let Some(instrument) = self.instruments.get(&cmd.instrument_id).cloned() else {
             tracing::warn!(
                 instrument_id = %cmd.instrument_id,
@@ -566,6 +560,39 @@ impl ExecutionClient for KiteExecutionClient {
         let http_client = self.http_client.clone();
         let account_id = self.core.account_id;
         let emitter = self.emitter.clone();
+        let Some(venue_order_id) = venue_order_id else {
+            // The spawned task needs an owned order because the cache is local to the engine.
+            let order = self.core.get_order(&cmd.client_order_id)?;
+            self.spawn_command("tagged order query", async move {
+                match lookup_tagged_order(
+                    &http_client,
+                    &order,
+                    &instrument,
+                    account_id,
+                    cmd.ts_init,
+                )
+                .await
+                {
+                    Ok(Some(report)) => {
+                        publish_order_report(report, &instrument, &http_client, &emitter).await;
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            client_order_id = %cmd.client_order_id,
+                            "Kite order not found by tag",
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            client_order_id = %cmd.client_order_id,
+                            "Failed to recover Kite order by tag",
+                        );
+                    }
+                }
+            });
+            return Ok(());
+        };
         self.spawn_command("order query", async move {
             let history = match http_client.get_order_history(venue_order_id.as_str()).await {
                 Ok(history) => history,
@@ -703,14 +730,25 @@ impl ExecutionClient for KiteExecutionClient {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let venue_order_id = match (cmd.venue_order_id, cmd.client_order_id) {
             (Some(venue_order_id), _) => venue_order_id,
-            (None, Some(client_order_id)) => self
-                .core
-                .cache()
-                .venue_order_id(&client_order_id)
-                .copied()
-                .with_context(|| {
-                    format!("Cannot query Kite order {client_order_id} without a venue order ID")
-                })?,
+            (None, Some(client_order_id)) => {
+                let cached_id = self.core.cache().venue_order_id(&client_order_id).copied();
+                let Some(venue_order_id) = cached_id else {
+                    let order = self.core.get_order(&client_order_id)?;
+                    let instrument_id = cmd.instrument_id.unwrap_or_else(|| order.instrument_id());
+                    let instrument = self.instruments.get(&instrument_id).with_context(|| {
+                        format!("Kite instrument {instrument_id} is not loaded")
+                    })?;
+                    return lookup_tagged_order(
+                        &self.http_client,
+                        &order,
+                        instrument,
+                        self.core.account_id,
+                        cmd.ts_init,
+                    )
+                    .await;
+                };
+                venue_order_id
+            }
             (None, None) => anyhow::bail!(
                 "Kite order status report requires a client or venue order identifier"
             ),
@@ -978,6 +1016,70 @@ fn reconcile_fills(
     Ok(reports)
 }
 
+/// Recovers an order whose acknowledgement never supplied a venue order ID.
+///
+/// A miss is conclusive only when Kite's daily order book covers the submission date.
+async fn lookup_tagged_order(
+    http_client: &KiteHttpClient,
+    order: &OrderAny,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let client_order_id = order.client_order_id();
+    anyhow::ensure!(
+        instrument.id() == order.instrument_id()
+            && order.account_id().is_none_or(|id| id == account_id),
+        "Kite order {client_order_id} does not match the query"
+    );
+
+    let india_date = |ts: jiff::Timestamp| ts.to_zoned(INDIA_TIME_ZONE.clone()).date();
+    let day = india_date(jiff::Timestamp::now());
+    let orders = http_client.get_orders().await?;
+    let report = parse_tagged_order_report(&orders, order, instrument, account_id, ts_init)?;
+    if report.is_none() {
+        // A request spanning midnight in India may have returned the next day's order book.
+        let submitted = order
+            .ts_submitted()
+            .map(|ts| india_date(ts.to_datetime_utc()));
+        anyhow::ensure!(
+            submitted == Some(day) && india_date(jiff::Timestamp::now()) == day,
+            "Kite order book does not establish the outcome of {client_order_id}"
+        );
+    }
+    Ok(report)
+}
+
+/// Rebuilds an order's fills in execution order so brokerage caps apply cumulatively,
+/// carrying the report's client order ID through before Nautilus caches the venue ID.
+fn build_order_fills(
+    mut trades: Vec<KiteTradeRecord>,
+    instrument: &InstrumentAny,
+    report: &OrderStatusReport,
+) -> anyhow::Result<Vec<FillReport>> {
+    trades.sort_unstable_by_key(|trade| trade.fill_timestamp);
+    let mut turnover = Decimal::ZERO;
+    let mut fills = Vec::with_capacity(trades.len());
+    for trade in trades {
+        anyhow::ensure!(
+            trade.order_id == report.venue_order_id.as_str()
+                && report.order_side == Some(trade.transaction_type.into()),
+            "Kite trade {} does not match order {}",
+            trade.trade_id,
+            report.venue_order_id
+        );
+        fills.push(build_fill_report(
+            &trade,
+            instrument,
+            report.account_id,
+            report.client_order_id,
+            &mut turnover,
+            report.ts_init,
+        )?);
+    }
+    Ok(fills)
+}
+
 /// Calculates incremental commission for `trade`, advances cumulative order `turnover`,
 /// and builds the corresponding Nautilus [`FillReport`].
 fn build_fill_report(
@@ -1130,52 +1232,52 @@ async fn process_order_update(
             return;
         }
     };
-    if update.filled_quantity == 0 {
+    publish_order_report(report, instrument, http_client, emitter).await;
+}
+
+/// Publishes a WebSocket update or tag-recovered order together with its actual trades.
+///
+/// Nautilus needs those fills to reconcile executed quantity and commissions.
+async fn publish_order_report(
+    report: OrderStatusReport,
+    instrument: &InstrumentAny,
+    http_client: &KiteHttpClient,
+    emitter: &ExecutionEventEmitter,
+) {
+    if report.filled_qty.is_zero() {
         emitter.send_order_status_report(report);
         return;
     }
 
-    let trades = http_client.get_order_trades(&update.order_id).await;
-    let trades = match trades {
+    let order_id = report.venue_order_id.as_str();
+    let trades = match http_client.get_order_trades(order_id).await {
         Ok(trades) if trades.is_empty() => {
-            // Kite can deliver the WebSocket update before the order book reflects it:
+            // Kite can report a fill before the trades endpoint exposes it:
             // https://kite.trade/forum/discussion/14512/doubts-about-order-update-postbacks-over-websocket
             tokio::time::sleep(ORDER_TRADES_RETRY_DELAY).await;
-            http_client.get_order_trades(&update.order_id).await
+            http_client.get_order_trades(order_id).await
         }
         result => result,
     };
-    let mut trades = match trades {
+    let trades = match trades {
         Ok(trades) => trades,
         Err(error) => {
-            tracing::warn!(%error, order_id = %update.order_id, "Failed to fetch Kite order trades; deferring filled order update for reconciliation");
+            tracing::warn!(%error, %order_id, "Failed to fetch Kite order trades; deferring filled order update for reconciliation");
             return;
         }
     };
-    trades.sort_unstable_by_key(|trade| trade.fill_timestamp);
-
-    let mut turnover = Decimal::ZERO;
-    let mut fills = Vec::with_capacity(trades.len());
-    for trade in trades {
-        match build_fill_report(&trade, instrument, account_id, None, &mut turnover, ts_init) {
-            Ok(fill) => fills.push(fill),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    order_id = %update.order_id,
-                    trade_id = %trade.trade_id,
-                    "Deferring filled Kite order update for reconciliation",
-                );
-                return;
-            }
+    let fills = match build_order_fills(trades, instrument, &report) {
+        Ok(fills) => fills,
+        Err(error) => {
+            tracing::warn!(%error, %order_id, "Failed to reconcile Kite fills; deferring order update");
+            return;
         }
-    }
-
+    };
     if fills.is_empty() {
         tracing::warn!(
-            order_id = %update.order_id,
-            filled_quantity = update.filled_quantity,
-            "Kite order update reported fills but the order trades endpoint returned none; deferring filled order update for reconciliation",
+            %order_id,
+            filled_quantity = %report.filled_qty,
+            "Kite reported fills but the order trades endpoint returned none; deferring order update",
         );
     } else {
         emitter.send_order_with_fills(report, fills);
@@ -1250,17 +1352,19 @@ mod tests {
     use nautilus_common::cache::Cache;
     use nautilus_common::messages::execution::{CancelAllOrders, GenerateFillReports};
     use nautilus_core::{Params, UUID4, UnixNanos};
-    use nautilus_model::enums::{OrderSide, OrderType, PositionSide};
+    use nautilus_model::enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce};
     use nautilus_model::instruments::InstrumentAny;
     use nautilus_model::instruments::stubs::option_contract_appl;
     use nautilus_model::orders::stubs::TestOrderEventStubs;
     use nautilus_model::orders::{Order, OrderTestBuilder};
-    use nautilus_model::reports::PositionStatusReport;
+    use nautilus_model::reports::{OrderStatusReport, PositionStatusReport};
     use nautilus_model::types::{Currency, Price, Quantity};
     use rust_decimal::dec;
     use serde_json::json;
 
-    use super::{merge_position_report, open_orders_for_cancel_all, reconcile_fills};
+    use super::{
+        build_order_fills, merge_position_report, open_orders_for_cancel_all, reconcile_fills,
+    };
     use crate::common::consts::{VENUE_MCX, VENUE_NFO, VENUE_NSE};
     use crate::execution::models::{KiteProduct, KiteTradeRecord, KiteTransactionType};
 
@@ -1399,5 +1503,67 @@ mod tests {
         let error =
             reconcile_fills(vec![mtf], &cmd, &instruments, account_id, |_| None).unwrap_err();
         assert!(format!("{error:#}").contains("unsupported Kite product MTF"));
+    }
+
+    #[test]
+    fn builds_order_fills_with_client_id_and_rejects_mismatches() {
+        let mut option = option_contract_appl();
+        option.id = "INFY26DEC1500CE.NFO".into();
+        option.raw_symbol = option.id.symbol;
+        option.strike_currency = Currency::INR();
+        option.quote_currency = Currency::INR();
+        option.settlement_currency = Currency::INR();
+        option.info = Some(Params::new(
+            [("instrument_token".to_owned(), json!(42))].into(),
+        ));
+        let instrument = InstrumentAny::OptionContract(option);
+        let order_time = "2026-11-25T10:00:00"
+            .parse::<jiff::civil::DateTime>()
+            .unwrap();
+        let trade = KiteTradeRecord {
+            trade_id: "3".into(),
+            order_id: "2000".into(),
+            exchange_order_id: None,
+            trading_symbol: "INFY26DEC1500CE".into(),
+            exchange: VENUE_NFO.into(),
+            instrument_token: 42,
+            transaction_type: KiteTransactionType::Sell,
+            product: KiteProduct::Normal,
+            average_price: dec!(100),
+            quantity: 75,
+            fill_timestamp: "2026-11-25T10:15:00".parse().unwrap(),
+            order_timestamp: order_time.time(),
+            exchange_timestamp: order_time,
+        };
+        let report = OrderStatusReport::new(
+            "KITE-001".into(),
+            "INFY26DEC1500CE.NFO".into(),
+            Some("O-1".into()),
+            "2000".into(),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Filled,
+            Quantity::from(75),
+            Quantity::from(75),
+            1.into(),
+            1.into(),
+            1.into(),
+            None,
+        );
+
+        let fills = build_order_fills(vec![trade.clone()], &instrument, &report).unwrap();
+        let [fill] = fills.as_slice() else {
+            panic!("expected one fill");
+        };
+        assert_eq!(fill.client_order_id, report.client_order_id);
+        assert_eq!(fill.venue_order_id, report.venue_order_id);
+        assert!(fill.commission.as_decimal() > rust_decimal::Decimal::ZERO);
+
+        let wrong_side = KiteTradeRecord {
+            transaction_type: KiteTransactionType::Buy,
+            ..trade
+        };
+        assert!(build_order_fills(vec![wrong_side], &instrument, &report).is_err());
     }
 }
