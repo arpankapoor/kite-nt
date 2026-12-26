@@ -21,7 +21,8 @@ use nautilus_live::execution::failure::CommandFailure;
 use nautilus_live::task::TaskRef;
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
-use nautilus_model::enums::{OmsType, PositionSide};
+use nautilus_model::enums::{OmsType, OrderType, PositionSide, TimeInForce};
+use nautilus_model::events::OrderDeniedReason;
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId,
 };
@@ -39,12 +40,14 @@ use crate::common::tasks::{ClientTasks, combine_disconnect_results, ws_stream_is
 use crate::config::KiteExecutionClientConfig;
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{
-    ExecutionMarket, KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KiteTradeRecord,
+    ExecutionMarket, KiteOrderRecord, KiteOrderUpdate, KiteOrderVariety, KitePlaceOrderRequest,
+    KiteTradeRecord,
 };
 use crate::execution::parse::{
-    parse_account_state, parse_fill_report, parse_holding_status_report, parse_kite_product,
-    parse_modify_order_request, parse_order_status_report, parse_order_update_report,
-    parse_place_order_request, parse_position_status_report, parse_tagged_order_report,
+    KiteExecutionParseError, parse_account_state, parse_fill_report, parse_holding_status_report,
+    parse_kite_product, parse_modify_order_request, parse_order_status_report,
+    parse_order_update_report, parse_place_order_request, parse_position_status_report,
+    parse_tagged_order_report,
 };
 use crate::http::client::{KiteCommandError, KiteHttpClient};
 use crate::http::error::KiteException;
@@ -220,20 +223,11 @@ impl KiteExecutionClient {
             return;
         }
 
-        let instrument_id = order.instrument_id();
-        let Some(instrument) = self.instruments.get(&instrument_id) else {
-            self.emitter.emit_order_denied(
-                &order,
-                &format!("Kite execution instrument {instrument_id} is not loaded"),
-            );
-            return;
-        };
-        let request = match parse_kite_product(params)
-            .and_then(|product| parse_place_order_request(&order, instrument, product, ts_init))
-        {
+        let instrument = self.instruments.get(&order.instrument_id());
+        let request = match validate_order(&order, instrument, params, ts_init) {
             Ok(request) => request,
-            Err(error) => {
-                self.emitter.emit_order_denied(&order, &error.to_string());
+            Err(reason) => {
+                self.emitter.emit_order_denied(&order, &reason.to_string());
                 return;
             }
         };
@@ -470,9 +464,8 @@ impl ExecutionClient for KiteExecutionClient {
         }
 
         let Some(venue_order_id) = cmd.venue_order_id.or_else(|| order.venue_order_id()) else {
-            self.emitter.emit_order_cancel_rejected(
+            self.emitter.emit_order_cancel_denied(
                 &order,
-                None,
                 "Kite cancellation requires a venue order ID",
                 get_atomic_clock_realtime().get_time_ns(),
                 Some(cmd.command_id),
@@ -519,9 +512,8 @@ impl ExecutionClient for KiteExecutionClient {
 
             let Some(venue_order_id) = cancel.venue_order_id.or_else(|| order.venue_order_id())
             else {
-                self.emitter.emit_order_cancel_rejected(
+                self.emitter.emit_order_cancel_denied(
                     &order,
-                    None,
                     "Kite cancellation requires a venue order ID",
                     get_atomic_clock_realtime().get_time_ns(),
                     Some(cancel.command_id),
@@ -648,9 +640,8 @@ impl ExecutionClient for KiteExecutionClient {
         }
 
         let Some(venue_order_id) = cmd.venue_order_id.or_else(|| order.venue_order_id()) else {
-            self.emitter.emit_order_modify_rejected(
+            self.emitter.emit_order_modify_denied(
                 &order,
-                None,
                 "Kite modification requires a venue order ID",
                 get_atomic_clock_realtime().get_time_ns(),
                 Some(cmd.command_id),
@@ -658,13 +649,12 @@ impl ExecutionClient for KiteExecutionClient {
             return Ok(());
         };
         let Some(instrument) = self.instruments.get(&cmd.instrument_id) else {
-            self.emitter.emit_order_modify_rejected(
+            let reason = OrderDeniedReason::InstrumentNotFound {
+                instrument_id: cmd.instrument_id,
+            };
+            self.emitter.emit_order_modify_denied(
                 &order,
-                Some(venue_order_id),
-                &format!(
-                    "Kite execution instrument {} is not loaded",
-                    cmd.instrument_id
-                ),
+                &reason.to_string(),
                 get_atomic_clock_realtime().get_time_ns(),
                 Some(cmd.command_id),
             );
@@ -673,9 +663,8 @@ impl ExecutionClient for KiteExecutionClient {
         let request = match parse_modify_order_request(&cmd, instrument) {
             Ok(request) => request,
             Err(error) => {
-                self.emitter.emit_order_modify_rejected(
+                self.emitter.emit_order_modify_denied(
                     &order,
-                    Some(venue_order_id),
                     &error.to_string(),
                     get_atomic_clock_realtime().get_time_ns(),
                     Some(cmd.command_id),
@@ -928,6 +917,62 @@ impl ExecutionClient for KiteExecutionClient {
         }
 
         Ok(reports.into_values().collect())
+    }
+}
+
+/// Validates a Nautilus order before emitting `OrderSubmitted` and builds its Kite request.
+fn validate_order(
+    order: &OrderAny,
+    instrument: Option<&InstrumentAny>,
+    params: Option<&Params>,
+    ts_init: UnixNanos,
+) -> Result<KitePlaceOrderRequest, OrderDeniedReason> {
+    let Some(instrument) = instrument else {
+        return Err(OrderDeniedReason::InstrumentNotFound {
+            instrument_id: order.instrument_id(),
+        });
+    };
+    let product =
+        parse_kite_product(params).map_err(|error| OrderDeniedReason::ValidationFailed {
+            detail: error.to_string(),
+        })?;
+    parse_place_order_request(order, instrument, product, ts_init)
+        .map_err(|error| order_denied_reason(order, error))
+}
+
+fn order_denied_reason(order: &OrderAny, error: KiteExecutionParseError) -> OrderDeniedReason {
+    if order.is_post_only() {
+        return OrderDeniedReason::unsupported_post_only();
+    }
+    if order.is_reduce_only() {
+        return OrderDeniedReason::UnsupportedReduceOnly;
+    }
+    if order.is_quote_quantity() {
+        return OrderDeniedReason::unsupported_quote_quantity();
+    }
+    if order.contingency_type().is_some()
+        || order.order_list_id().is_some()
+        || order.parent_order_id().is_some()
+    {
+        return OrderDeniedReason::UnsupportedOrderList {
+            detail: error.to_string(),
+        };
+    }
+    match order.order_type() {
+        OrderType::Market | OrderType::Limit | OrderType::StopMarket | OrderType::StopLimit => {}
+        order_type => return OrderDeniedReason::UnsupportedOrderType { order_type },
+    }
+    match order.time_in_force() {
+        TimeInForce::Day | TimeInForce::Ioc => {}
+        TimeInForce::Gtd => {
+            if order.expire_time().is_none() {
+                return OrderDeniedReason::MissingExpireTime;
+            }
+        }
+        time_in_force => return OrderDeniedReason::UnsupportedTimeInForce(time_in_force),
+    }
+    OrderDeniedReason::ValidationFailed {
+        detail: error.to_string(),
     }
 }
 
