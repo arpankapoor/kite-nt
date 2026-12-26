@@ -358,7 +358,11 @@ fn process_market_data(
             }
         }
         Err(error) => {
-            tracing::warn!(%error, %instrument_id, instrument_token = token, "Ignoring invalid Kite market data");
+            if let Some(source) = std::error::Error::source(&error) {
+                tracing::warn!(%error, %source, %instrument_id, instrument_token = token, "Ignoring invalid Kite market data");
+            } else {
+                tracing::warn!(%error, %instrument_id, instrument_token = token, "Ignoring invalid Kite market data");
+            }
         }
     }
 }

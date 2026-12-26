@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use nautilus_core::UnixNanos;
 use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
@@ -17,6 +18,7 @@ use nautilus_model::instruments::{
 };
 use nautilus_model::types::{Currency, Price, Quantity};
 use rust_decimal::{Decimal, dec};
+use thiserror::Error;
 
 use crate::common::consts::{
     INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO,
@@ -86,6 +88,29 @@ pub fn parse_instruments_csv(
     Ok(instruments)
 }
 
+#[derive(Debug, Error)]
+#[error(
+    "invalid historical candle at {timestamp}: open={open}, high={high}, low={low}, close={close}"
+)]
+struct InvalidHistoricalCandle {
+    timestamp: Timestamp,
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+    #[source]
+    source: anyhow::Error,
+}
+
+#[derive(Debug, Error)]
+enum HistoricalCandleError {
+    #[error(transparent)]
+    Correctness(#[from] CorrectnessError),
+
+    #[error(transparent)]
+    Invalid(#[from] InvalidHistoricalCandle),
+}
+
 pub(crate) fn parse_historical_candles(
     candles: Vec<KiteHistoricalCandle>,
     instrument: &InstrumentAny,
@@ -123,7 +148,11 @@ pub(crate) fn parse_historical_candles(
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, instrument_id = %instrument.id(), %bar_type, "Skipping invalid Kite historical candle");
+                if let Some(source) = std::error::Error::source(&error) {
+                    tracing::warn!(%error, %source, instrument_id = %instrument.id(), %bar_type, "Skipping invalid Kite historical candle");
+                } else {
+                    tracing::warn!(%error, instrument_id = %instrument.id(), %bar_type, "Skipping invalid Kite historical candle");
+                }
             }
         }
     }
@@ -139,18 +168,23 @@ fn parse_historical_candle(
     bar_type: BarType,
     timestamp: UnixNanos,
     ts_init: UnixNanos,
-) -> CorrectnessResult<Bar> {
+) -> Result<Bar, HistoricalCandleError> {
     let open = instrument_price(candle.open, instrument)?;
     let high = instrument_price(candle.high, instrument)?;
     let low = instrument_price(candle.low, instrument)?;
     let close = instrument_price(candle.close, instrument)?;
     let volume = instrument_quantity(Decimal::from(candle.volume), instrument)?;
     Bar::new_checked(bar_type, open, high, low, close, volume, timestamp, ts_init).map_err(
-        |error| CorrectnessError::PredicateViolation {
-            message: format!(
-                "invalid historical candle at {}: open={}, high={}, low={}, close={}: {error}",
-                candle.timestamp, candle.open, candle.high, candle.low, candle.close,
-            ),
+        |source| {
+            InvalidHistoricalCandle {
+                timestamp: candle.timestamp,
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+                source,
+            }
+            .into()
         },
     )
 }
@@ -1147,7 +1181,13 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
                 .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "invalid historical candle at 2023-11-14T22:13:20Z: open=1000.00, high=990.00, low=990.00, close=1005.00: high >= open"
+            "invalid historical candle at 2023-11-14T22:13:20Z: open=1000.00, high=990.00, low=990.00, close=1005.00"
+        );
+        assert_eq!(
+            std::error::Error::source(&error)
+                .expect("expected underlying correctness error")
+                .to_string(),
+            "high >= open"
         );
 
         let data = parse_historical_candles(

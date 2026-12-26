@@ -83,6 +83,22 @@ impl KiteMarketDataSelection {
     }
 }
 
+/// Failure while normalizing a decoded Kite market-data packet into Nautilus records.
+#[derive(Debug, Error)]
+pub enum KiteMarketDataError {
+    /// Price, quantity, or Nautilus model conversion failure.
+    #[error(transparent)]
+    Correctness(#[from] CorrectnessError),
+
+    /// Quote tick failed Nautilus validation.
+    #[error("invalid Kite quote")]
+    InvalidQuote(#[source] anyhow::Error),
+
+    /// Order-book depth snapshot failed Nautilus validation.
+    #[error("invalid Kite order book depth")]
+    InvalidBookDepth(#[source] anyhow::Error),
+}
+
 /// Decodes a raw Kite WebSocket frame into a typed message.
 pub fn parse_frame(frame: &KiteWsFrame) -> Result<KiteWsMessage, KiteFrameDecodeError> {
     match frame.kind {
@@ -101,7 +117,7 @@ pub fn normalize_market_data(
     data: &KiteMarketData,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> CorrectnessResult<Vec<Data>> {
+) -> Result<Vec<Data>, KiteMarketDataError> {
     normalize_selected_market_data(data, instrument, ts_init, KiteMarketDataSelection::ALL)
 }
 
@@ -110,10 +126,12 @@ pub(crate) fn normalize_selected_market_data(
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
     selection: KiteMarketDataSelection,
-) -> CorrectnessResult<Vec<Data>> {
+) -> Result<Vec<Data>, KiteMarketDataError> {
     if let InstrumentAny::IndexInstrument(index) = instrument {
-        return parse_index_price(data, index, ts_init)
-            .map(|update| update.map(Data::IndexPrice).into_iter().collect());
+        return Ok(parse_index_price(data, index, ts_init)?
+            .map(Data::IndexPrice)
+            .into_iter()
+            .collect());
     }
 
     let KiteMarketData::Full(quote) = data else {
@@ -239,7 +257,7 @@ fn parse_quote_tick(
     quote: &KiteFullQuote,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> CorrectnessResult<Option<QuoteTick>> {
+) -> Result<Option<QuoteTick>, KiteMarketDataError> {
     let Some(bid) = quote.bids.iter().find(|level| level.quantity != 0) else {
         return Ok(None);
     };
@@ -265,16 +283,14 @@ fn parse_quote_tick(
         ts_init,
     )
     .map(Some)
-    .map_err(|error| CorrectnessError::PredicateViolation {
-        message: format!("invalid Kite quote: {error}"),
-    })
+    .map_err(KiteMarketDataError::InvalidQuote)
 }
 
 fn parse_order_book_snapshot(
     quote: &KiteFullQuote,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> CorrectnessResult<OrderBookDepth> {
+) -> Result<OrderBookDepth, KiteMarketDataError> {
     let (bids, bid_counts) = parse_book_side(&quote.bids, OrderSide::Buy, instrument)?;
     let (asks, ask_counts) = parse_book_side(&quote.offers, OrderSide::Sell, instrument)?;
     let ts_event = quote
@@ -293,9 +309,7 @@ fn parse_order_book_snapshot(
         ts_event,
         ts_init,
     )
-    .map_err(|error| CorrectnessError::PredicateViolation {
-        message: format!("invalid Kite order book depth: {error}"),
-    })
+    .map_err(KiteMarketDataError::InvalidBookDepth)
 }
 
 fn parse_packet(packet: &[u8]) -> Result<KiteMarketData, KiteFrameDecodeError> {

@@ -9,7 +9,7 @@ use nautilus_model::enums::{OrderSide, OrderType, TimeInForce};
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
-use strum::EnumString;
+use strum::{Display, EnumString};
 
 use crate::common::consts::{VENUE_BFO, VENUE_BSE, VENUE_NFO, VENUE_NSE};
 use crate::http::error::KiteException;
@@ -66,7 +66,9 @@ pub enum KiteTransactionType {
 }
 
 /// Kite product used for an order or position.
-#[derive(Clone, Copy, Debug, Default, Deserialize, EnumString, Eq, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Display, EnumString, Eq, PartialEq, Serialize,
+)]
 pub enum KiteProduct {
     /// Cash & Carry for equity.
     #[serde(rename = "CNC")]

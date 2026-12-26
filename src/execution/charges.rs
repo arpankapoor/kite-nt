@@ -50,7 +50,7 @@ pub enum KiteChargesError {
     NegativeTurnover,
 
     /// The selected Kite product is not supported for the instrument.
-    #[error("unsupported Kite product {0:?}")]
+    #[error("unsupported Kite product {0}")]
     UnsupportedProduct(KiteProduct),
 
     /// The instrument or venue does not have a supported charge schedule.

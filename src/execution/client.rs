@@ -1423,6 +1423,6 @@ mod tests {
         cmd.venue_order_id = Some("1".into());
         let error =
             reconcile_fills(vec![mtf], &cmd, &instruments, account_id, |_| None).unwrap_err();
-        assert!(format!("{error:#}").contains("unsupported Kite product MarginTradingFacility"));
+        assert!(format!("{error:#}").contains("unsupported Kite product MTF"));
     }
 }
