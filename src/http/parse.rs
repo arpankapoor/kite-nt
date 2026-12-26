@@ -108,18 +108,19 @@ pub(crate) fn parse_historical_candles(
             }
         })?;
 
-        if include_open_interest && let Some(value) = candle.open_interest {
-            open_interest.push(KiteHistoricalOpenInterest::new(
-                instrument.id(),
-                bar_type,
-                value,
-                timestamp,
-                ts_init,
-            ));
-        }
-
         match parse_historical_candle(&candle, instrument, bar_type, timestamp, ts_init) {
-            Ok(bar) => bars.push(bar),
+            Ok(bar) => {
+                bars.push(bar);
+                if include_open_interest && let Some(value) = candle.open_interest {
+                    open_interest.push(KiteHistoricalOpenInterest::new(
+                        instrument.id(),
+                        bar_type,
+                        value,
+                        timestamp,
+                        ts_init,
+                    ));
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, instrument_id = %instrument.id(), %bar_type, "Skipping invalid Kite historical candle");
             }
@@ -1138,7 +1139,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
         );
 
         let data = parse_historical_candles(
-            vec![candle.clone(), invalid_candle, candle.clone()],
+            vec![candle.clone(), invalid_candle.clone(), candle.clone()],
             &instrument,
             bar_type,
         )
@@ -1164,7 +1165,9 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             BAR_SPEC_1_MINUTE_LAST,
             AggregationSource::External,
         );
-        let data = parse_historical_candles(vec![candle], &future, future_bar_type).unwrap();
+        let data = parse_historical_candles(vec![candle, invalid_candle], &future, future_bar_type)
+            .unwrap();
+        assert_eq!(data.bars.len(), 1);
         assert_eq!(data.open_interest.len(), 1);
         assert_eq!(data.open_interest[0].open_interest, 678);
         assert_eq!(data.open_interest[0].ts_init, data.bars[0].ts_init);
