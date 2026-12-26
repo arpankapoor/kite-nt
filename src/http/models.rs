@@ -21,7 +21,7 @@ use crate::http::error::KiteException;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct KiteInstrument {
     /// Numerical identifier used for subscribing to live market quotes with the WebSocket API.
-    pub instrument_token: u64,
+    pub instrument_token: u32,
     /// The numerical identifier issued by the exchange representing the instrument.
     pub exchange_token: u64,
     /// Exchange tradingsymbol of the instrument.

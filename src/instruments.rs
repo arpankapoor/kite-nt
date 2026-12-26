@@ -151,7 +151,7 @@ pub async fn load_instruments(
 }
 
 /// Returns the Kite instrument token stored in a Nautilus instrument's metadata.
-pub fn instrument_token(instrument: &InstrumentAny) -> CorrectnessResult<u64> {
+pub fn instrument_token(instrument: &InstrumentAny) -> CorrectnessResult<u32> {
     let info = match instrument {
         InstrumentAny::Equity(instrument) => instrument.info.as_ref(),
         InstrumentAny::FuturesContract(instrument) => instrument.info.as_ref(),
@@ -170,13 +170,20 @@ pub fn instrument_token(instrument: &InstrumentAny) -> CorrectnessResult<u64> {
         message: format!("Kite instrument {} has no metadata", instrument.id()),
     })?;
 
-    info.get_u64(INSTRUMENT_TOKEN_INFO_KEY)
-        .ok_or_else(|| CorrectnessError::PredicateViolation {
+    let token = info.get_u64(INSTRUMENT_TOKEN_INFO_KEY).ok_or_else(|| {
+        CorrectnessError::PredicateViolation {
             message: format!(
                 "Kite instrument {} has no valid {INSTRUMENT_TOKEN_INFO_KEY} metadata",
                 instrument.id()
             ),
-        })
+        }
+    })?;
+    u32::try_from(token).map_err(|_| CorrectnessError::PredicateViolation {
+        message: format!(
+            "Kite instrument {} has out-of-range {INSTRUMENT_TOKEN_INFO_KEY} {token}",
+            instrument.id()
+        ),
+    })
 }
 
 pub(crate) fn validate_loaded_instruments(

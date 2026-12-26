@@ -515,7 +515,7 @@ impl KiteHttpClient {
     )]
     async fn get_historical_candle_batches(
         &self,
-        instrument_token: u64,
+        instrument_token: u32,
         interval: KiteCandleInterval,
         from: DateTime,
         to: DateTime,
@@ -691,7 +691,7 @@ impl KiteHttpClient {
 
     async fn get_historical_candles_once(
         &self,
-        instrument_token: u64,
+        instrument_token: u32,
         interval: KiteCandleInterval,
         from: DateTime,
         to: DateTime,

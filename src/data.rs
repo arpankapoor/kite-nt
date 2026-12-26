@@ -39,6 +39,53 @@ use crate::websocket::client::{KiteWsClient, KiteWsClientError};
 use crate::websocket::messages::{KiteMarketData, KiteWebSocketMode, KiteWsDataEvent};
 use crate::websocket::parse::{KiteMarketDataSelection, normalize_selected_market_data};
 
+/// Loaded instrument paired with its already-parsed Kite WebSocket token.
+struct LoadedInstrument {
+    instrument: InstrumentAny,
+    token: u32,
+}
+
+/// Synchronized lookup tables for loaded Kite instruments.
+///
+/// Built in one constructor so ID-to-instrument and token-to-ID mappings cannot drift.
+#[derive(Default)]
+struct InstrumentRegistry {
+    by_id: HashMap<InstrumentId, LoadedInstrument>,
+    ids_by_token: HashMap<u32, InstrumentId>,
+}
+
+impl InstrumentRegistry {
+    fn from_instruments(instruments: Vec<InstrumentAny>) -> anyhow::Result<Self> {
+        let mut by_id = HashMap::with_capacity(instruments.len());
+        let mut ids_by_token = HashMap::with_capacity(instruments.len());
+
+        for instrument in instruments {
+            let instrument_id = instrument.id();
+            let token = instrument_token(&instrument)?;
+            ids_by_token.insert(token, instrument_id);
+            by_id.insert(instrument_id, LoadedInstrument { instrument, token });
+        }
+
+        Ok(Self {
+            by_id,
+            ids_by_token,
+        })
+    }
+
+    fn get(&self, instrument_id: &InstrumentId) -> Option<&LoadedInstrument> {
+        self.by_id.get(instrument_id)
+    }
+
+    fn get_by_token(&self, token: u32) -> Option<&InstrumentAny> {
+        let instrument_id = self.ids_by_token.get(&token)?;
+        self.by_id.get(instrument_id).map(|entry| &entry.instrument)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &InstrumentAny> {
+        self.by_id.values().map(|entry| &entry.instrument)
+    }
+}
+
 pub(crate) struct KiteDataClient {
     client_id: ClientId,
     http_client: KiteHttpClient,
@@ -47,10 +94,8 @@ pub(crate) struct KiteDataClient {
     ws_stream_task: Option<TaskRef>,
     is_connected: bool,
     data_sender: EventSender<DataEvent>,
-    // Full Nautilus instruments keyed by their stable domain identifiers.
-    instruments: Arc<HashMap<InstrumentId, InstrumentAny>>,
-    // Resolves Kite's numeric WebSocket tokens to Nautilus instrument identifiers.
-    instrument_ids_by_token: Arc<HashMap<u32, InstrumentId>>,
+    // Loaded Nautilus instruments indexed by both domain ID and Kite numeric token.
+    instruments: Arc<InstrumentRegistry>,
     // Requested Nautilus data types for each Kite WebSocket token.
     subscriptions: Arc<AtomicMap<u32, KiteMarketDataSelection>>,
     instrument_store: Option<Arc<dyn KiteInstrumentStore>>,
@@ -67,8 +112,7 @@ impl KiteDataClient {
             ws_stream_task: None,
             is_connected: false,
             data_sender: get_data_event_sender(),
-            instruments: Arc::new(HashMap::new()),
-            instrument_ids_by_token: Arc::new(HashMap::new()),
+            instruments: Arc::new(InstrumentRegistry::default()),
             subscriptions: Arc::new(AtomicMap::new()),
             instrument_store: config.instrument_store,
             instrument_universe: config.instrument_universe,
@@ -89,17 +133,9 @@ impl KiteDataClient {
         )
         .await?;
         validate_loaded_instruments(&requested, &instruments)?;
-        let mut instruments_by_id = HashMap::with_capacity(instruments.len());
-        let mut instrument_ids_by_token = HashMap::with_capacity(instruments.len());
+        let registry = InstrumentRegistry::from_instruments(instruments)?;
 
-        for instrument in instruments {
-            let instrument_id = instrument.id();
-            let token = u32::try_from(instrument_token(&instrument)?)?;
-            instrument_ids_by_token.insert(token, instrument_id);
-            instruments_by_id.insert(instrument_id, instrument);
-        }
-
-        for instrument in instruments_by_id.values() {
+        for instrument in registry.values() {
             if let Err(error) = self
                 .data_sender
                 .send(DataEvent::Data(instrument.clone().into()))
@@ -108,8 +144,7 @@ impl KiteDataClient {
             }
         }
 
-        self.instruments = Arc::new(instruments_by_id);
-        self.instrument_ids_by_token = Arc::new(instrument_ids_by_token);
+        self.instruments = Arc::new(registry);
 
         Ok(())
     }
@@ -119,19 +154,11 @@ impl KiteDataClient {
         stream: UnboundedReceiverStream<KiteWsDataEvent>,
     ) -> anyhow::Result<()> {
         let instruments = Arc::clone(&self.instruments);
-        let instrument_ids_by_token = Arc::clone(&self.instrument_ids_by_token);
         let subscriptions = Arc::clone(&self.subscriptions);
         let data_sender = self.data_sender.clone();
 
         self.ws_stream_task = Some(self.tasks.spawn_named("Kite data WebSocket", async move {
-            if let Err(error) = run_ws_stream(
-                stream,
-                instruments,
-                instrument_ids_by_token,
-                subscriptions,
-                data_sender,
-            )
-            .await
+            if let Err(error) = run_ws_stream(stream, instruments, subscriptions, data_sender).await
             {
                 tracing::warn!(%error, "Kite data WebSocket stream failed");
             }
@@ -140,40 +167,60 @@ impl KiteDataClient {
     }
 
     fn kite_index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
-        let (instrument, token) = self.kite_instrument_token(instrument_id)?;
-        if !matches!(instrument, InstrumentAny::IndexInstrument(_)) {
+        let entry = self.loaded_instrument(instrument_id)?;
+        if !matches!(entry.instrument, InstrumentAny::IndexInstrument(_)) {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!("Kite instrument {instrument_id} is not an index"),
             }
             .into());
         }
 
-        Ok(token)
+        Ok(entry.token)
     }
 
     fn kite_non_index_token(&self, instrument_id: InstrumentId) -> anyhow::Result<u32> {
-        let (instrument, token) = self.kite_instrument_token(instrument_id)?;
-        if matches!(instrument, InstrumentAny::IndexInstrument(_)) {
+        let entry = self.loaded_instrument(instrument_id)?;
+        if matches!(entry.instrument, InstrumentAny::IndexInstrument(_)) {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!("Kite instrument {instrument_id} is an index"),
             }
             .into());
         }
 
-        Ok(token)
+        Ok(entry.token)
     }
 
-    fn kite_instrument_token(
-        &self,
-        instrument_id: InstrumentId,
-    ) -> anyhow::Result<(&InstrumentAny, u32)> {
-        let instrument = self.instruments.get(&instrument_id).ok_or_else(|| {
+    fn loaded_instrument(&self, instrument_id: InstrumentId) -> anyhow::Result<&LoadedInstrument> {
+        self.instruments.get(&instrument_id).ok_or_else(|| {
             CorrectnessError::PredicateViolation {
                 message: format!("unknown Kite instrument {instrument_id}"),
             }
-        })?;
+            .into()
+        })
+    }
 
-        Ok((instrument, u32::try_from(instrument_token(instrument)?)?))
+    fn set_open_interest_subscription(
+        &mut self,
+        data_type: &DataType,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        if data_type.type_name() != KITE_OPEN_INTEREST_TYPE {
+            tracing::warn!(
+                data_type = data_type.type_name(),
+                action = if enabled {
+                    "subscription"
+                } else {
+                    "unsubscription"
+                },
+                "Unsupported Kite custom data request"
+            );
+            return Ok(());
+        }
+
+        let instrument_id = open_interest_instrument_id(data_type)?;
+        self.update_market_data_subscription(instrument_id, |subscriptions| {
+            subscriptions.open_interest = enabled;
+        })
     }
 
     fn update_market_data_subscription(
@@ -259,8 +306,7 @@ fn open_interest_instrument_id(data_type: &DataType) -> anyhow::Result<Instrumen
 
 async fn run_ws_stream(
     mut stream: UnboundedReceiverStream<KiteWsDataEvent>,
-    instruments: Arc<HashMap<InstrumentId, InstrumentAny>>,
-    instrument_ids_by_token: Arc<HashMap<u32, InstrumentId>>,
+    instruments: Arc<InstrumentRegistry>,
     subscriptions: Arc<AtomicMap<u32, KiteMarketDataSelection>>,
     data_sender: EventSender<DataEvent>,
 ) -> anyhow::Result<()> {
@@ -268,14 +314,7 @@ async fn run_ws_stream(
         match event {
             KiteWsDataEvent::MarketData { data, ts_init } => {
                 for data in data {
-                    process_market_data(
-                        &data,
-                        ts_init,
-                        &instruments,
-                        &instrument_ids_by_token,
-                        &subscriptions,
-                        &data_sender,
-                    );
+                    process_market_data(&data, ts_init, &instruments, &subscriptions, &data_sender);
                 }
             }
             KiteWsDataEvent::Reconnected => tracing::info!("Kite WebSocket reconnected"),
@@ -287,23 +326,19 @@ async fn run_ws_stream(
 fn process_market_data(
     data: &KiteMarketData,
     ts_init: UnixNanos,
-    instruments: &HashMap<InstrumentId, InstrumentAny>,
-    instrument_ids_by_token: &HashMap<u32, InstrumentId>,
+    instruments: &InstrumentRegistry,
     subscriptions: &AtomicMap<u32, KiteMarketDataSelection>,
     data_sender: &EventSender<DataEvent>,
 ) {
     let token = data.instrument_token();
-    let Some(instrument_id) = instrument_ids_by_token.get(&token) else {
+    let Some(instrument) = instruments.get_by_token(token) else {
         tracing::warn!(
             instrument_token = token,
             "Ignoring market data for unknown Kite instrument"
         );
         return;
     };
-    let Some(instrument) = instruments.get(instrument_id) else {
-        tracing::warn!(%instrument_id, instrument_token = token, "Kite instrument lookup is inconsistent");
-        return;
-    };
+    let instrument_id = instrument.id();
 
     let selection = match instrument {
         InstrumentAny::IndexInstrument(_) => KiteMarketDataSelection::ALL,
@@ -351,8 +386,7 @@ impl DataClient for KiteDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         tracing::debug!(client_id = %self.client_id, "Resetting Kite data client");
-        self.instruments = Arc::new(HashMap::new());
-        self.instrument_ids_by_token = Arc::new(HashMap::new());
+        self.instruments = Arc::new(InstrumentRegistry::default());
         self.subscriptions.store(Default::default());
         Ok(())
     }
@@ -370,18 +404,7 @@ impl DataClient for KiteDataClient {
     }
 
     fn subscribe(&mut self, cmd: SubscribeCustomData) -> anyhow::Result<()> {
-        if cmd.data_type.type_name() != KITE_OPEN_INTEREST_TYPE {
-            tracing::warn!(
-                data_type = cmd.data_type.type_name(),
-                "Unsupported Kite custom data subscription"
-            );
-            return Ok(());
-        }
-
-        let instrument_id = open_interest_instrument_id(&cmd.data_type)?;
-        self.update_market_data_subscription(instrument_id, |subscriptions| {
-            subscriptions.open_interest = true;
-        })
+        self.set_open_interest_subscription(&cmd.data_type, true)
     }
 
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
@@ -416,18 +439,7 @@ impl DataClient for KiteDataClient {
     }
 
     fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> anyhow::Result<()> {
-        if cmd.data_type.type_name() != KITE_OPEN_INTEREST_TYPE {
-            tracing::warn!(
-                data_type = cmd.data_type.type_name(),
-                "Unsupported Kite custom data unsubscription"
-            );
-            return Ok(());
-        }
-
-        let instrument_id = open_interest_instrument_id(&cmd.data_type)?;
-        self.update_market_data_subscription(instrument_id, |subscriptions| {
-            subscriptions.open_interest = false;
-        })
+        self.set_open_interest_subscription(&cmd.data_type, false)
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
@@ -450,7 +462,7 @@ impl DataClient for KiteDataClient {
         let mut failures = Vec::new();
         for instrument_id in &request.instrument_ids {
             match self.instruments.get(instrument_id) {
-                Some(instrument) => instruments.push(instrument.clone()),
+                Some(entry) => instruments.push(entry.instrument.clone()),
                 None => failures.push(format!("unknown Kite instrument {instrument_id}")),
             }
         }
@@ -530,13 +542,13 @@ impl DataClient for KiteDataClient {
             .iter()
             .map(|bar_type| {
                 let instrument_id = bar_type.instrument_id();
-                let instrument =
-                    self.instruments
-                        .get(&instrument_id)
-                        .cloned()
-                        .ok_or_else(|| CorrectnessError::PredicateViolation {
-                            message: format!("unknown Kite instrument {instrument_id}"),
-                        })?;
+                let instrument = self
+                    .instruments
+                    .get(&instrument_id)
+                    .map(|entry| entry.instrument.clone())
+                    .ok_or_else(|| CorrectnessError::PredicateViolation {
+                        message: format!("unknown Kite instrument {instrument_id}"),
+                    })?;
                 candle_interval(*bar_type, &instrument)?;
                 Ok((*bar_type, instrument))
             })
@@ -664,8 +676,7 @@ impl DataClient for KiteDataClient {
         let close_result = self.ws_client.disconnect_data().await;
         let tasks_result = self.finish_tasks().await;
         self.ws_stream_task = None;
-        self.instruments = Arc::new(HashMap::new());
-        self.instrument_ids_by_token = Arc::new(HashMap::new());
+        self.instruments = Arc::new(InstrumentRegistry::default());
         self.subscriptions.store(Default::default());
         self.is_connected = false;
 

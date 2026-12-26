@@ -638,7 +638,7 @@ fn validate_instrument(
     exchange: &str,
     trading_symbol: &str,
 ) -> Result<(), KiteExecutionParseError> {
-    let mismatch = if instrument_token(instrument)? != u64::from(token) {
+    let mismatch = if instrument_token(instrument)? != token {
         Some(format!("token does not match {token}"))
     } else if instrument.id().venue.as_str() != exchange {
         Some(format!("venue does not match {exchange}"))
