@@ -1296,6 +1296,8 @@ async fn publish_order_report(
         return;
     }
 
+    // Kite's WebSocket order postbacks omit trade IDs and individual fills, so fetch the order's
+    // trades here before publishing filled updates.
     let order_id = report.venue_order_id.as_str();
     let trades = match http_client.get_order_trades(order_id).await {
         Ok(trades) if trades.is_empty() => {
@@ -1356,6 +1358,8 @@ async fn run_ws_stream(
                 tracing::info!("Kite execution WebSocket reconnected");
             }
         }
+        // Kite does not push margin updates over WebSocket and delivers fund-addition notices as
+        // `Message` events, so refresh account state after every execution stream event.
         if let Err(error) = refresh_account_state(&http_client, &emitter).await {
             tracing::warn!(%error, "Failed to refresh Kite account state after WebSocket event");
         }

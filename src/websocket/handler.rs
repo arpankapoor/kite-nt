@@ -180,6 +180,8 @@ impl KiteWsFeedHandler {
             .reconnect_delay_max_ms(RECONNECT_DELAY_MAX_MS)
             .reconnect_backoff_factor(RECONNECT_BACKOFF_FACTOR)
             .reconnect_jitter_ms(RECONNECT_JITTER_MS)
+            // Kite sends periodic 1-byte binary heartbeats even when markets are quiet, so
+            // `idle_timeout_ms` detects silent peers without spurious reconnects.
             .idle_timeout_ms(IDLE_TIMEOUT_MS)
             .build()?;
         let client = WebSocketClient::builder()
