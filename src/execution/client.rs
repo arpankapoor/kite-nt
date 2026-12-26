@@ -444,7 +444,11 @@ impl ExecutionClient for KiteExecutionClient {
         self.await_account_registered().await?;
         let stream = self.ws_client.connect_execution().await?;
         if let Err(error) = self.spawn_ws_stream(stream) {
-            self.ws_client.disconnect_execution().await?;
+            if let Err(close_error) = self.ws_client.disconnect_execution().await {
+                return Err(
+                    error.context(format!("Kite WebSocket cleanup also failed: {close_error}"))
+                );
+            }
             return Err(error);
         }
         self.core.set_session_established();
@@ -939,7 +943,7 @@ fn reconcile_fills(
     client_order_id: impl Fn(&VenueOrderId) -> Option<ClientOrderId>,
 ) -> anyhow::Result<Vec<FillReport>> {
     trades.sort_unstable_by_key(|trade| trade.fill_timestamp);
-    let mut turnover_by_order = HashMap::<String, Decimal>::new();
+    let mut turnover_by_order = HashMap::<VenueOrderId, Decimal>::new();
     let mut reports = Vec::with_capacity(trades.len());
 
     for trade in trades {
@@ -981,22 +985,13 @@ fn reconcile_fills(
 
         let instrument = instruments_get(instruments, &trade.exchange, &trade.trading_symbol)?;
         let venue_order_id = VenueOrderId::new_checked(&trade.order_id)?;
-        let turnover = turnover_by_order.entry(trade.order_id.clone()).or_default();
-        let fill_turnover = trade.average_price * Decimal::from(trade.quantity);
-        let commission = fill_commission(
-            instrument,
-            trade.product,
-            trade.transaction_type,
-            *turnover,
-            fill_turnover,
-        )?;
-        *turnover += fill_turnover;
-        reports.push(parse_fill_report(
+        let turnover = turnover_by_order.entry(venue_order_id).or_default();
+        reports.push(build_fill_report(
             &trade,
             instrument,
             account_id,
             client_order_id(&venue_order_id),
-            commission,
+            turnover,
             cmd.ts_init,
         )?);
     }
@@ -1007,6 +1002,37 @@ fn reconcile_fills(
             && cmd.end.is_none_or(|end| report.ts_event <= end)
     });
     Ok(reports)
+}
+
+/// Calculates incremental commission for `trade`, advances cumulative order `turnover`,
+/// and builds the corresponding Nautilus [`FillReport`].
+fn build_fill_report(
+    trade: &KiteTradeRecord,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    client_order_id: Option<ClientOrderId>,
+    turnover: &mut Decimal,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    let fill_turnover = trade.average_price * Decimal::from(trade.quantity);
+    let commission = fill_commission(
+        instrument,
+        trade.product,
+        trade.transaction_type,
+        *turnover,
+        fill_turnover,
+    )
+    .context("failed to calculate Kite fill commission")?;
+    *turnover += fill_turnover;
+    parse_fill_report(
+        trade,
+        instrument,
+        account_id,
+        client_order_id,
+        commission,
+        ts_init,
+    )
+    .context("failed to parse Kite fill")
 }
 
 fn validate_fill_scope(trade: &KiteTradeRecord) -> Result<(), KiteChargesError> {
@@ -1159,25 +1185,15 @@ async fn process_order_update(
     let mut turnover = Decimal::ZERO;
     let mut fills = Vec::with_capacity(trades.len());
     for trade in trades {
-        let fill_turnover = trade.average_price * Decimal::from(trade.quantity);
-        let commission = match fill_commission(
-            instrument,
-            trade.product,
-            trade.transaction_type,
-            turnover,
-            fill_turnover,
-        ) {
-            Ok(commission) => commission,
-            Err(error) => {
-                tracing::warn!(%error, order_id = %update.order_id, "Failed to calculate Kite fill commission; deferring filled order update for reconciliation");
-                return;
-            }
-        };
-        turnover += fill_turnover;
-        match parse_fill_report(&trade, instrument, account_id, None, commission, ts_init) {
+        match build_fill_report(&trade, instrument, account_id, None, &mut turnover, ts_init) {
             Ok(fill) => fills.push(fill),
             Err(error) => {
-                tracing::warn!(%error, order_id = %update.order_id, trade_id = %trade.trade_id, "Failed to parse Kite fill; deferring filled order update for reconciliation");
+                tracing::warn!(
+                    %error,
+                    order_id = %update.order_id,
+                    trade_id = %trade.trade_id,
+                    "Deferring filled Kite order update for reconciliation",
+                );
                 return;
             }
         }
