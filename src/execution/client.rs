@@ -9,12 +9,12 @@ use nautilus_common::cache::{Cache, OrderRef};
 use nautilus_common::clients::ExecutionClient;
 use nautilus_common::live::sender::EventSender;
 use nautilus_common::live::{get_data_event_sender, get_exec_event_sender};
-use nautilus_common::messages::DataEvent;
 use nautilus_common::messages::execution::{
     BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
     GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
+use nautilus_common::messages::{DataEvent, ExecutionEvent};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::execution::failure::CommandFailure;
@@ -95,6 +95,10 @@ impl KiteExecutionClient {
             instrument_store: config.instrument_store,
             instrument_universe: config.instrument_universe,
         }
+    }
+
+    pub(crate) fn set_exec_event_sender(&mut self, sender: EventSender<ExecutionEvent>) {
+        self.emitter.set_sender(sender);
     }
 
     async fn load_execution_instruments(

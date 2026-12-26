@@ -5,6 +5,7 @@ use nautilus_common::cache::CacheView;
 use nautilus_common::clients::{DataClient, ExecutionClient};
 use nautilus_common::clock::Clock;
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
+use nautilus_common::live::try_get_exec_event_sender;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::enums::{AccountType, OmsType};
 use nautilus_model::identifiers::{ClientId, TraderId, Venue};
@@ -80,7 +81,11 @@ impl ExecutionClientFactory for KiteExecutionClientFactory {
             Some(Currency::INR()),
             cache,
         );
-        Ok(Box::new(KiteExecutionClient::new(core, config.clone())))
+        let mut client = KiteExecutionClient::new(core, config.clone());
+        if let Some(sender) = try_get_exec_event_sender() {
+            client.set_exec_event_sender(sender);
+        }
+        Ok(Box::new(client))
     }
 
     fn name(&self) -> &str {
