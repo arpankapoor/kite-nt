@@ -6,8 +6,6 @@
 
 /// Shared Kite WebSocket client.
 pub mod client;
-/// Kite WebSocket transport and packet errors.
-pub mod error;
 /// Kite WebSocket wire messages and adapter events.
 pub mod messages;
 /// Kite WebSocket frame decoding and Nautilus normalization.

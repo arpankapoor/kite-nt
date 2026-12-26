@@ -11,15 +11,45 @@ use nautilus_model::enums::OrderSide;
 use nautilus_model::instruments::{IndexInstrument, Instrument, InstrumentAny};
 use nautilus_network::RECONNECTED;
 use rust_decimal::Decimal;
+use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::common::parse::{instrument_price, instrument_quantity};
 use crate::data_types::{KiteOpenInterest, supports_open_interest};
-use crate::websocket::error::KiteWsError;
 use crate::websocket::messages::{
     KiteDepthLevel, KiteFullQuote, KiteIndexFullQuote, KiteIndexQuote, KiteLtp, KiteMarketData,
     KiteQuote, KiteWsFrame, KiteWsFrameKind, KiteWsMessage, KiteWsTextMessage,
 };
+
+/// Failure while decoding a binary Kite WebSocket frame.
+#[derive(Debug, Error)]
+pub enum KiteFrameDecodeError {
+    /// A packet ended before its declared length.
+    #[error("incomplete WebSocket frame: expected {expected} bytes, found {remaining}")]
+    IncompleteFrame {
+        /// Required byte count.
+        expected: usize,
+        /// Available byte count.
+        remaining: usize,
+    },
+
+    /// Kite sent a packet length unsupported by its documented protocol.
+    #[error("unsupported Kite WebSocket packet length {0}")]
+    InvalidPacketLength(usize),
+
+    /// Kite supplied an invalid UNIX timestamp.
+    #[error("invalid {field} timestamp {value}")]
+    InvalidTimestamp {
+        /// Packet field containing the timestamp.
+        field: &'static str,
+        /// Invalid timestamp value.
+        value: u32,
+    },
+
+    /// Bytes remained after all declared packets were decoded.
+    #[error("Kite WebSocket frame has {0} trailing bytes")]
+    TrailingBytes(usize),
+}
 
 const LTP_PACKET_LENGTH: usize = 8;
 const INDEX_QUOTE_PACKET_LENGTH: usize = 28;
@@ -54,7 +84,7 @@ impl KiteMarketDataSelection {
 }
 
 /// Decodes a raw Kite WebSocket frame into a typed message.
-pub fn parse_frame(frame: &KiteWsFrame) -> Result<KiteWsMessage, KiteWsError> {
+pub fn parse_frame(frame: &KiteWsFrame) -> Result<KiteWsMessage, KiteFrameDecodeError> {
     match frame.kind {
         KiteWsFrameKind::Binary => {
             parse_binary_message(&frame.payload).map(KiteWsMessage::MarketData)
@@ -134,7 +164,7 @@ fn parse_open_interest(
     )))
 }
 
-fn parse_binary_message(bytes: &[u8]) -> Result<Vec<KiteMarketData>, KiteWsError> {
+fn parse_binary_message(bytes: &[u8]) -> Result<Vec<KiteMarketData>, KiteFrameDecodeError> {
     if bytes.len() < 2 {
         return Ok(Vec::new());
     }
@@ -149,7 +179,7 @@ fn parse_binary_message(bytes: &[u8]) -> Result<Vec<KiteMarketData>, KiteWsError
     }
 
     if !cursor.is_empty() {
-        return Err(KiteWsError::TrailingBytes(cursor.len()));
+        return Err(KiteFrameDecodeError::TrailingBytes(cursor.len()));
     }
 
     Ok(messages)
@@ -268,7 +298,7 @@ fn parse_order_book_snapshot(
     })
 }
 
-fn parse_packet(packet: &[u8]) -> Result<KiteMarketData, KiteWsError> {
+fn parse_packet(packet: &[u8]) -> Result<KiteMarketData, KiteFrameDecodeError> {
     let mut cursor = packet;
     let instrument_token = read_u32(&mut cursor)?;
     let divisor = price_divisor(instrument_token);
@@ -312,7 +342,7 @@ fn parse_packet(packet: &[u8]) -> Result<KiteMarketData, KiteWsError> {
                 offers,
             }))
         }
-        length => Err(KiteWsError::InvalidPacketLength(length)),
+        length => Err(KiteFrameDecodeError::InvalidPacketLength(length)),
     }
 }
 
@@ -320,7 +350,7 @@ fn parse_quote(
     cursor: &mut &[u8],
     instrument_token: u32,
     divisor: i64,
-) -> Result<KiteQuote, KiteWsError> {
+) -> Result<KiteQuote, KiteFrameDecodeError> {
     Ok(KiteQuote {
         instrument_token,
         last_price: read_price(cursor, divisor)?,
@@ -340,7 +370,7 @@ fn parse_index_quote(
     cursor: &mut &[u8],
     instrument_token: u32,
     divisor: i64,
-) -> Result<KiteIndexQuote, KiteWsError> {
+) -> Result<KiteIndexQuote, KiteFrameDecodeError> {
     Ok(KiteIndexQuote {
         instrument_token,
         last_price: read_price(cursor, divisor)?,
@@ -352,7 +382,10 @@ fn parse_index_quote(
     })
 }
 
-fn read_depth_levels(cursor: &mut &[u8], divisor: i64) -> Result<[KiteDepthLevel; 5], KiteWsError> {
+fn read_depth_levels(
+    cursor: &mut &[u8],
+    divisor: i64,
+) -> Result<[KiteDepthLevel; 5], KiteFrameDecodeError> {
     Ok([
         read_depth_level(cursor, divisor)?,
         read_depth_level(cursor, divisor)?,
@@ -362,7 +395,10 @@ fn read_depth_levels(cursor: &mut &[u8], divisor: i64) -> Result<[KiteDepthLevel
     ])
 }
 
-fn read_depth_level(cursor: &mut &[u8], divisor: i64) -> Result<KiteDepthLevel, KiteWsError> {
+fn read_depth_level(
+    cursor: &mut &[u8],
+    divisor: i64,
+) -> Result<KiteDepthLevel, KiteFrameDecodeError> {
     let level = KiteDepthLevel {
         quantity: read_u32(cursor)?,
         price: read_price(cursor, divisor)?,
@@ -384,22 +420,22 @@ const fn price_divisor(instrument_token: u32) -> i64 {
     }
 }
 
-fn read_u16(buffer: &mut &[u8]) -> Result<u16, KiteWsError> {
+fn read_u16(buffer: &mut &[u8]) -> Result<u16, KiteFrameDecodeError> {
     buffer.try_get_u16().map_err(incomplete_frame)
 }
 
-fn read_u32(buffer: &mut &[u8]) -> Result<u32, KiteWsError> {
+fn read_u32(buffer: &mut &[u8]) -> Result<u32, KiteFrameDecodeError> {
     buffer.try_get_u32().map_err(incomplete_frame)
 }
 
-fn read_price(buffer: &mut &[u8], divisor: i64) -> Result<Decimal, KiteWsError> {
+fn read_price(buffer: &mut &[u8], divisor: i64) -> Result<Decimal, KiteFrameDecodeError> {
     Ok(Decimal::from(read_u32(buffer)?) / Decimal::from(divisor))
 }
 
 fn read_timestamp(
     buffer: &mut &[u8],
     field: &'static str,
-) -> Result<Option<Timestamp>, KiteWsError> {
+) -> Result<Option<Timestamp>, KiteFrameDecodeError> {
     let value = read_u32(buffer)?;
     if value == 0 {
         return Ok(None);
@@ -407,7 +443,7 @@ fn read_timestamp(
 
     Timestamp::from_second(i64::from(value))
         .map(Some)
-        .map_err(|_| KiteWsError::InvalidTimestamp { field, value })
+        .map_err(|_| KiteFrameDecodeError::InvalidTimestamp { field, value })
 }
 
 fn parse_book_side(
@@ -431,20 +467,21 @@ fn parse_book_side(
     Ok((orders, counts))
 }
 
-fn take<'a>(buffer: &mut &'a [u8], length: usize) -> Result<&'a [u8], KiteWsError> {
+fn take<'a>(buffer: &mut &'a [u8], length: usize) -> Result<&'a [u8], KiteFrameDecodeError> {
     let remaining = buffer.len();
-    let (taken, rest) = buffer
-        .split_at_checked(length)
-        .ok_or(KiteWsError::IncompleteFrame {
-            expected: length,
-            remaining,
-        })?;
+    let (taken, rest) =
+        buffer
+            .split_at_checked(length)
+            .ok_or(KiteFrameDecodeError::IncompleteFrame {
+                expected: length,
+                remaining,
+            })?;
     *buffer = rest;
     Ok(taken)
 }
 
-const fn incomplete_frame(error: TryGetError) -> KiteWsError {
-    KiteWsError::IncompleteFrame {
+const fn incomplete_frame(error: TryGetError) -> KiteFrameDecodeError {
+    KiteFrameDecodeError::IncompleteFrame {
         expected: error.requested,
         remaining: error.available,
     }

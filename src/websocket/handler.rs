@@ -13,7 +13,7 @@ use strum::VariantArray;
 use crate::common::consts::{KITE_VERSION, KITE_VERSION_HEADER};
 use crate::credential::KiteSessionCredentials;
 use crate::urls::websocket_url;
-use crate::websocket::error::KiteWsError;
+use crate::websocket::client::KiteWsClientError;
 use crate::websocket::messages::{
     KiteWebSocketMode, KiteWsDataEvent, KiteWsExecutionEvent, KiteWsFrame, KiteWsFrameKind,
     KiteWsMessage, KiteWsRequest,
@@ -37,8 +37,8 @@ pub(crate) type ExecutionReceiver = tokio::sync::mpsc::UnboundedReceiver<KiteWsE
 
 #[derive(Debug)]
 pub(crate) enum KiteWsCommand {
-    ConnectData(tokio::sync::oneshot::Sender<Result<DataReceiver, KiteWsError>>),
-    ConnectExecution(tokio::sync::oneshot::Sender<Result<ExecutionReceiver, KiteWsError>>),
+    ConnectData(tokio::sync::oneshot::Sender<Result<DataReceiver, KiteWsClientError>>),
+    ConnectExecution(tokio::sync::oneshot::Sender<Result<ExecutionReceiver, KiteWsClientError>>),
     DisconnectData(tokio::sync::oneshot::Sender<()>),
     DisconnectExecution(tokio::sync::oneshot::Sender<()>),
     Subscribe(Vec<u32>),
@@ -124,9 +124,9 @@ impl KiteWsFeedHandler {
         }
     }
 
-    async fn connect_data(&mut self) -> Result<DataReceiver, KiteWsError> {
+    async fn connect_data(&mut self) -> Result<DataReceiver, KiteWsClientError> {
         if self.data_tx.is_some() {
-            return Err(KiteWsError::ConsumerAlreadyConnected("data"));
+            return Err(KiteWsClientError::ConsumerAlreadyConnected("data"));
         }
         if self.client.is_none() {
             self.connect_transport().await?;
@@ -136,9 +136,9 @@ impl KiteWsFeedHandler {
         Ok(data_rx)
     }
 
-    async fn connect_execution(&mut self) -> Result<ExecutionReceiver, KiteWsError> {
+    async fn connect_execution(&mut self) -> Result<ExecutionReceiver, KiteWsClientError> {
         if self.execution_tx.is_some() {
-            return Err(KiteWsError::ConsumerAlreadyConnected("execution"));
+            return Err(KiteWsClientError::ConsumerAlreadyConnected("execution"));
         }
         if self.client.is_none() {
             self.connect_transport().await?;
@@ -167,7 +167,7 @@ impl KiteWsFeedHandler {
         }
     }
 
-    async fn connect_transport(&mut self) -> Result<(), KiteWsError> {
+    async fn connect_transport(&mut self) -> Result<(), KiteWsClientError> {
         let (message_handler, raw_rx) = create_raw_message_handler();
         let config = WebSocketConfig::builder()
             .url(self.connection_url().to_string())

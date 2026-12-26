@@ -35,8 +35,7 @@ use crate::instruments::{
     KiteInstrumentStore, exact_instrument_filter, instrument_token, load_instruments,
     validate_loaded_instruments,
 };
-use crate::websocket::client::KiteWsClient;
-use crate::websocket::error::KiteWsError;
+use crate::websocket::client::{KiteWsClient, KiteWsClientError};
 use crate::websocket::messages::{KiteMarketData, KiteWebSocketMode, KiteWsDataEvent};
 use crate::websocket::parse::{KiteMarketDataSelection, normalize_selected_market_data};
 
@@ -215,7 +214,7 @@ impl KiteDataClient {
         Ok(())
     }
 
-    fn subscribe_full(&self, token: u32) -> Result<(), KiteWsError> {
+    fn subscribe_full(&self, token: u32) -> Result<(), KiteWsClientError> {
         self.ws_client.subscribe(vec![token])?;
         self.ws_client
             .set_mode(KiteWebSocketMode::Full, vec![token])
