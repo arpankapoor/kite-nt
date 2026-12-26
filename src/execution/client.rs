@@ -353,7 +353,7 @@ impl KiteExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KiteExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established() && self.ws_stream_is_running()
     }
 
     fn client_id(&self) -> ClientId {
@@ -423,16 +423,16 @@ impl ExecutionClient for KiteExecutionClient {
 
         self.tasks.begin_shutdown();
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         Ok(())
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() && self.ws_stream_is_running() {
+        if self.is_connected() {
             return Ok(());
         }
-        if self.core.is_connected() {
+        if self.core.session_established() {
             tracing::warn!("Cleaning up terminated Kite execution stream before reconnecting");
             self.disconnect().await?;
         }
@@ -453,7 +453,7 @@ impl ExecutionClient for KiteExecutionClient {
             self.ws_client.disconnect_execution().await?;
             return Err(error);
         }
-        self.core.set_connected();
+        self.core.set_session_established();
         Ok(())
     }
 
@@ -462,7 +462,7 @@ impl ExecutionClient for KiteExecutionClient {
         let close_result = self.ws_client.disconnect_execution().await;
         let tasks_result = self.finish_tasks().await;
         self.ws_stream_task = None;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         match (close_result, tasks_result) {
             (Ok(()), Ok(())) => Ok(()),
@@ -475,7 +475,7 @@ impl ExecutionClient for KiteExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
+        let order = self.core.get_order(&cmd.client_order_id)?;
         self.dispatch_order_submit(order, cmd.params.as_ref(), cmd.ts_init);
         Ok(())
     }
@@ -488,7 +488,7 @@ impl ExecutionClient for KiteExecutionClient {
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
+        let order = self.core.get_order(&cmd.client_order_id)?;
         if order.is_closed() {
             tracing::warn!(client_order_id = %cmd.client_order_id, "Cannot cancel closed Kite order");
             return Ok(());
@@ -648,7 +648,7 @@ impl ExecutionClient for KiteExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
+        let order = self.core.get_order(&cmd.client_order_id)?;
         if order.is_closed() {
             tracing::warn!(client_order_id = %cmd.client_order_id, "Cannot modify closed Kite order");
             return Ok(());

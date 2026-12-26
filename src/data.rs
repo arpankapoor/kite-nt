@@ -530,7 +530,6 @@ impl DataClient for KiteDataClient {
             .bar_types
             .iter()
             .map(|bar_type| {
-                candle_interval(*bar_type)?;
                 let instrument_id = bar_type.instrument_id();
                 let instrument =
                     self.instruments
@@ -539,6 +538,7 @@ impl DataClient for KiteDataClient {
                         .ok_or_else(|| CorrectnessError::PredicateViolation {
                             message: format!("unknown Kite instrument {instrument_id}"),
                         })?;
+                candle_interval(*bar_type, &instrument)?;
                 Ok((*bar_type, instrument))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

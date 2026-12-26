@@ -153,17 +153,23 @@ fn parse_historical_candle(
     )
 }
 
-pub(crate) fn candle_interval(bar_type: BarType) -> CorrectnessResult<KiteCandleInterval> {
-    if !bar_type.is_standard()
-        || !bar_type.is_externally_aggregated()
-        || bar_type.spec().price_type != PriceType::Last
-    {
+pub(crate) fn candle_interval(
+    bar_type: BarType,
+    instrument: &InstrumentAny,
+) -> CorrectnessResult<KiteCandleInterval> {
+    let specification = bar_type.spec();
+    // Index futures and options trade at their own prices, independent of the spot index level.
+    let supported_price = match specification.price_type {
+        PriceType::Last => true,
+        PriceType::Index => matches!(instrument, InstrumentAny::IndexInstrument(_)),
+        _ => false,
+    };
+    if !bar_type.is_standard() || !bar_type.is_externally_aggregated() || !supported_price {
         return Err(CorrectnessError::PredicateViolation {
             message: format!("unsupported Kite bar type {bar_type}"),
         });
     }
 
-    let specification = bar_type.spec();
     match (specification.step.get(), specification.aggregation) {
         (1, BarAggregation::Minute) => Ok(KiteCandleInterval::Minute),
         (3, BarAggregation::Minute) => Ok(KiteCandleInterval::ThreeMinutes),
@@ -634,12 +640,13 @@ mod tests {
         VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO, VENUE_NFO, VENUE_NSE,
     };
     use crate::http::models::{
-        KiteHistoricalCandle, KiteInstrument, KiteInstrumentCsv, KiteInstrumentType,
+        KiteCandleInterval, KiteHistoricalCandle, KiteInstrument, KiteInstrumentCsv,
+        KiteInstrumentType,
     };
     use crate::http::parse::{
-        DerivativeClassificationContext, parse_equity_instrument, parse_futures_instrument,
-        parse_historical_candle, parse_historical_candles, parse_instrument, parse_instruments_csv,
-        parse_option_instrument,
+        DerivativeClassificationContext, candle_interval, parse_equity_instrument,
+        parse_futures_instrument, parse_historical_candle, parse_historical_candles,
+        parse_instrument, parse_instruments_csv, parse_option_instrument,
     };
     use crate::instruments::instrument_token;
 
@@ -1051,6 +1058,31 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
         for parsed in [parsed_equity, parsed_index] {
             assert_eq!(instrument_token(&parsed).unwrap(), 42);
         }
+    }
+
+    #[test]
+    fn historical_candles_accept_index_prices_only_for_spot_indices() {
+        let context = DerivativeClassificationContext::from_instruments(&[]);
+        let parse = |symbol, segment| {
+            let record = instrument(symbol, None, segment, VENUE_NSE, KiteInstrumentType::Equity);
+            parse_instrument(&record, &context, 42.into()).unwrap()
+        };
+        let index = parse("NIFTY 50", "INDICES");
+        let equity = parse("INFY", VENUE_NSE);
+
+        for label in [
+            "NIFTY 50.NSE-5-MINUTE-LAST-EXTERNAL",
+            "NIFTY 50.NSE-5-MINUTE-INDEX-EXTERNAL",
+        ] {
+            assert_eq!(
+                candle_interval(BarType::from(label), &index).unwrap(),
+                KiteCandleInterval::FiveMinutes
+            );
+        }
+        let equity_bar = BarType::from("INFY.NSE-5-MINUTE-INDEX-EXTERNAL");
+        assert!(candle_interval(equity_bar, &equity).is_err());
+        let internal = BarType::from("NIFTY 50.NSE-5-MINUTE-INDEX-INTERNAL");
+        assert!(candle_interval(internal, &index).is_err());
     }
 
     #[test]

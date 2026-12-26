@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use nautilus_core::correctness::CorrectnessError;
-use nautilus_execution::models::fee::FeeModel;
 use nautilus_model::enums::OptionKind;
+use nautilus_model::fees::FeeModel;
 use nautilus_model::identifiers::ClientOrderId;
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
@@ -276,6 +276,7 @@ impl FeeModel for KiteFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         let transaction_type = order.order_side().into();
         Ok(self.commissions.commission_for_fill(
@@ -471,8 +472,8 @@ fn round_rupee(value: Decimal) -> Decimal {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_execution::models::fee::FeeModel;
     use nautilus_model::enums::{OrderSide, OrderType};
+    use nautilus_model::fees::FeeModel;
     use nautilus_model::identifiers::{ClientOrderId, InstrumentId};
     use nautilus_model::instruments::stubs::futures_contract_es;
     use nautilus_model::instruments::{Instrument, InstrumentAny};
@@ -723,6 +724,7 @@ mod tests {
                     Quantity::from(100),
                     Price::from("1000"),
                     &future,
+                    None,
                 )
                 .unwrap()
                 .as_decimal(),

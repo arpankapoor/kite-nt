@@ -124,6 +124,8 @@ impl KiteHttpClient {
 
     /// Loads Kite [historical candle data] and converts it to Nautilus bars and open interest.
     ///
+    /// For spot indices, `LAST` and `INDEX` return the same Kite candles with different bar types.
+    ///
     /// `from` and `to` are interpreted as candle opening times in Indian Standard Time (UTC+05:30).
     /// Returned data uses the opening time as `ts_event` and the interval close as `ts_init`.
     ///
@@ -148,7 +150,7 @@ impl KiteHttpClient {
             .into());
         }
 
-        let interval = candle_interval(bar_type)?;
+        let interval = candle_interval(bar_type, instrument)?;
         let instrument_token = instrument_token(instrument)?;
         let candles = self
             .get_historical_candle_batches(
