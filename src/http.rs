@@ -6,7 +6,6 @@
 
 /// Authenticated Kite Connect HTTP client.
 pub mod client;
-pub(crate) mod consts;
 /// Kite Connect HTTP and API errors.
 pub mod error;
 /// Kite Connect request and response models.

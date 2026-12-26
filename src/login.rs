@@ -9,9 +9,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::common::consts::{KITE_VERSION, KITE_VERSION_HEADER};
+use crate::common::consts::{
+    CONTENT_TYPE_HEADER, FORM_CONTENT_TYPE, KITE_VERSION, KITE_VERSION_HEADER, TIMEOUT_SECONDS,
+};
 use crate::credential::{KiteAccessToken, KiteApiKey, KiteApiSecret, KiteRequestToken};
-use crate::http::consts::{CONTENT_TYPE_HEADER, FORM_CONTENT_TYPE, TIMEOUT_SECONDS};
 use crate::http::error::KiteApiError;
 use crate::http::response::{KiteResponseError, KiteStatusError, decode, ensure_success};
 use crate::urls::{api_url, join_login_url};

@@ -1,8 +1,16 @@
+use jiff::Timestamp;
+use jiff::civil::Date;
 use nautilus_core::correctness::CorrectnessResult;
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use nautilus_model::instruments::Instrument;
 use nautilus_model::types::{Price, Quantity};
 use rust_decimal::{Decimal, RoundingStrategy};
+
+use crate::common::consts::INDIA_TIME_ZONE;
+
+pub(crate) fn india_date(timestamp: Timestamp) -> Date {
+    timestamp.to_zoned(INDIA_TIME_ZONE.clone()).date()
+}
 
 pub(crate) fn parse_instrument_id(
     exchange: &str,

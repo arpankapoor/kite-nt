@@ -6,6 +6,10 @@ pub(crate) const KITE: &str = "KITE";
 pub(crate) const KITE_VERSION_HEADER: &str = "X-Kite-Version";
 pub(crate) const KITE_VERSION: &str = "3";
 
+pub(crate) const CONTENT_TYPE_HEADER: &str = "Content-Type";
+pub(crate) const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+pub(crate) const TIMEOUT_SECONDS: u64 = 30;
+
 pub(crate) const INSTRUMENT_TOKEN_INFO_KEY: &str = "instrument_token";
 
 pub(crate) const VENUE_BFO: &str = "BFO";

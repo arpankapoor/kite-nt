@@ -11,8 +11,7 @@ use nautilus_model::reports::{FillReport, OrderStatusReport, PositionStatusRepor
 use nautilus_model::types::Quantity;
 use rust_decimal::Decimal;
 
-use crate::common::consts::INDIA_TIME_ZONE;
-use crate::common::parse::parse_instrument_id;
+use crate::common::parse::{india_date, parse_instrument_id};
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{ExecutionMarket, KiteTradeRecord};
 use crate::execution::parse::parse_fill_report;
@@ -105,7 +104,6 @@ pub(super) async fn lookup_tagged_order(
         "Kite order {client_order_id} does not match the query"
     );
 
-    let india_date = |ts: jiff::Timestamp| ts.to_zoned(INDIA_TIME_ZONE.clone()).date();
     let day = india_date(jiff::Timestamp::now());
     let orders = http_client.get_orders().await?;
     let report = parse_tagged_order_report(&orders, order, instrument, account_id, ts_init)?;

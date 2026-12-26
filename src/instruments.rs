@@ -10,9 +10,10 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use thiserror::Error;
 
 use crate::common::consts::{
-    INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX,
-    VENUE_NCO, VENUE_NFO, VENUE_NSE,
+    INSTRUMENT_TOKEN_INFO_KEY, VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX, VENUE_NCO, VENUE_NFO,
+    VENUE_NSE,
 };
+use crate::common::parse::india_date;
 use crate::http::client::{KiteHttpClient, KiteInstrumentsError};
 use crate::http::error::KiteHttpError;
 use crate::http::models::{KiteInstrument, KiteInstrumentCsv};
@@ -139,7 +140,7 @@ pub async fn load_instruments(
     let Some(store) = store else {
         return Ok(http_client.get_instruments(filter).await?.0);
     };
-    let date = Timestamp::now().to_zoned(INDIA_TIME_ZONE.clone()).date();
+    let date = india_date(Timestamp::now());
 
     if let Some(csv) = store.load_snapshot(date).await? {
         return parse_instruments_csv(&csv, filter).map_err(Into::into);
