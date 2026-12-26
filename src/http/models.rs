@@ -592,7 +592,7 @@ impl From<(&KitePlaceOrderRequest, KiteOrderVariety)> for KiteOrderMarginRequest
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "status")]
-pub(crate) enum KiteResponse<T, E = serde_json::Value> {
+pub(crate) enum KiteResponse<T> {
     #[serde(rename = "success")]
     Success { data: T },
 
@@ -601,7 +601,7 @@ pub(crate) enum KiteResponse<T, E = serde_json::Value> {
         message: String,
         error_type: KiteException,
         #[serde(default)]
-        data: Option<E>,
+        data: Option<serde_json::Value>,
     },
 }
 

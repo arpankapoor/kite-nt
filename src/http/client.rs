@@ -467,11 +467,18 @@ impl KiteHttpClient {
             body: None,
             rate_limit_key,
         };
+        self.send_with_retry(&request).await
+    }
+
+    async fn send_with_retry(
+        &self,
+        request: &KiteHttpRequest<'_>,
+    ) -> Result<HttpResponse, KiteHttpError> {
         self.inner
             .retry_manager
             .invocation(
                 READ_OPERATION_NAME,
-                || self.send_authenticated_request(&request),
+                || self.send_authenticated_request(request),
                 should_retry_read,
                 KiteHttpError::Retry,
             )
@@ -538,17 +545,7 @@ impl KiteHttpClient {
             body,
             rate_limit_key: DEFAULT_RATE_LIMIT_KEY,
         };
-        let response = self
-            .inner
-            .retry_manager
-            .invocation(
-                READ_OPERATION_NAME,
-                || self.send_authenticated_request(&request),
-                should_retry_read,
-                KiteHttpError::Retry,
-            )
-            .execute()
-            .await?;
+        let response = self.send_with_retry(&request).await?;
 
         decode(response)
     }
