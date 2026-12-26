@@ -11,6 +11,7 @@ use nautilus_model::enums::{
     AssetClass, BarAggregation, ExerciseStyle, OptionKind, OptionPremiumStyle, PriceType,
     SettlementType,
 };
+use nautilus_model::identifiers::InstrumentId;
 use nautilus_model::instruments::{
     Equity, FuturesContract, IndexInstrument, Instrument, InstrumentAny, OptionContract,
 };
@@ -197,6 +198,50 @@ struct DerivativeClassificationContext {
     index_underlyings: HashSet<(String, String)>,
 }
 
+/// Classification and already-parsed metadata for a derivative's underlying.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClassifiedDerivative<'a> {
+    underlying: &'a str,
+    kind: UnderlyingKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnderlyingKind {
+    /// Index derivative on a cash exchange (`NSE` or `BSE`), optionally linked to its spot index.
+    CashIndex {
+        index_id: Option<InstrumentId>,
+    },
+    /// Index derivative on a non-cash exchange (for example, `MCX`).
+    Index,
+    Equity {
+        cash_venue: &'static str,
+    },
+    Fx {
+        quote_currency: Currency,
+    },
+    Debt,
+    Commodity,
+}
+
+impl UnderlyingKind {
+    const fn asset_class(self) -> AssetClass {
+        match self {
+            Self::CashIndex { .. } | Self::Index => AssetClass::Index,
+            Self::Equity { .. } => AssetClass::Equity,
+            Self::Fx { .. } => AssetClass::FX,
+            Self::Debt => AssetClass::Debt,
+            Self::Commodity => AssetClass::Commodity,
+        }
+    }
+
+    fn currency(self) -> Currency {
+        match self {
+            Self::Fx { quote_currency } => quote_currency,
+            _ => Currency::INR(),
+        }
+    }
+}
+
 impl DerivativeClassificationContext {
     #[cfg(test)]
     fn from_instruments(instruments: &[KiteInstrument]) -> Self {
@@ -235,21 +280,10 @@ impl DerivativeClassificationContext {
         }
     }
 
-    fn derivative_asset_class(&self, instrument: &KiteInstrument) -> CorrectnessResult<AssetClass> {
-        if !matches!(
-            instrument.instrument_type,
-            KiteInstrumentType::Future
-                | KiteInstrumentType::CallOption
-                | KiteInstrumentType::PutOption
-        ) {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!(
-                    "expected a derivative instrument, received {:?}",
-                    instrument.instrument_type
-                ),
-            });
-        }
-
+    fn classify_derivative<'a>(
+        &self,
+        instrument: &'a KiteInstrument,
+    ) -> CorrectnessResult<ClassifiedDerivative<'a>> {
         let underlying_venue = underlying_venue(&instrument.exchange).ok_or_else(|| {
             CorrectnessError::PredicateViolation {
                 message: format!("unsupported futures exchange {}", instrument.exchange),
@@ -258,33 +292,48 @@ impl DerivativeClassificationContext {
         let underlying = derivative_underlying(instrument)?;
         let key = (underlying_venue.to_owned(), underlying.to_owned());
 
-        if self.index_underlyings.contains(&key) {
-            return Ok(AssetClass::Index);
-        }
-        if instrument.exchange == VENUE_CDS {
-            if parse_currency_pair(underlying).is_some() {
-                return Ok(AssetClass::FX);
+        let kind = if self.index_underlyings.contains(&key) {
+            if matches!(underlying_venue, VENUE_NSE | VENUE_BSE) {
+                let symbol = INDEX_DERIVATIVE_ALIASES
+                    .iter()
+                    .find_map(|&(venue, root, symbol)| {
+                        (venue == underlying_venue && root == underlying).then_some(symbol)
+                    })
+                    .unwrap_or(underlying);
+                let index_id = self
+                    .index_underlyings
+                    .contains(&(underlying_venue.to_owned(), symbol.to_owned()))
+                    .then(|| parse_instrument_id(underlying_venue, symbol))
+                    .transpose()?;
+                UnderlyingKind::CashIndex { index_id }
+            } else {
+                UnderlyingKind::Index
             }
-            if is_debt_underlying(underlying) {
-                return Ok(AssetClass::Debt);
+        } else if instrument.exchange == VENUE_CDS {
+            if let Some((_, quote_currency)) = parse_currency_pair(underlying) {
+                UnderlyingKind::Fx { quote_currency }
+            } else if is_debt_underlying(underlying) {
+                UnderlyingKind::Debt
+            } else {
+                return Err(CorrectnessError::PredicateViolation {
+                    message: format!("could not classify CDS derivative underlying {underlying}"),
+                });
             }
-
+        } else if matches!(instrument.exchange.as_str(), VENUE_MCX | VENUE_NCO) {
+            UnderlyingKind::Commodity
+        } else if self.equity_underlyings.contains(&key) {
+            UnderlyingKind::Equity {
+                cash_venue: underlying_venue,
+            }
+        } else {
             return Err(CorrectnessError::PredicateViolation {
-                message: format!("could not classify CDS derivative underlying {underlying}"),
+                message: format!(
+                    "could not classify derivative underlying {underlying}.{underlying_venue}"
+                ),
             });
-        }
-        if matches!(instrument.exchange.as_str(), VENUE_MCX | VENUE_NCO) {
-            return Ok(AssetClass::Commodity);
-        }
-        if self.equity_underlyings.contains(&key) {
-            return Ok(AssetClass::Equity);
-        }
+        };
 
-        Err(CorrectnessError::PredicateViolation {
-            message: format!(
-                "could not classify derivative underlying {underlying}.{underlying_venue}"
-            ),
-        })
+        Ok(ClassifiedDerivative { underlying, kind })
     }
 }
 
@@ -303,8 +352,13 @@ fn parse_instrument(
         }
         KiteInstrumentType::Future => parse_futures_instrument(instrument, context, ts_init)
             .map(InstrumentAny::FuturesContract),
-        KiteInstrumentType::CallOption | KiteInstrumentType::PutOption => {
-            parse_option_instrument(instrument, context, ts_init).map(InstrumentAny::OptionContract)
+        KiteInstrumentType::CallOption => {
+            parse_option_instrument(instrument, OptionKind::Call, context, ts_init)
+                .map(InstrumentAny::OptionContract)
+        }
+        KiteInstrumentType::PutOption => {
+            parse_option_instrument(instrument, OptionKind::Put, context, ts_init)
+                .map(InstrumentAny::OptionContract)
         }
     }
 }
@@ -313,15 +367,6 @@ fn parse_index_instrument(
     instrument: &KiteInstrument,
     ts_init: UnixNanos,
 ) -> CorrectnessResult<IndexInstrument> {
-    if instrument.segment != INDICES_SEGMENT {
-        return Err(CorrectnessError::PredicateViolation {
-            message: format!(
-                "expected an index instrument, received segment {}",
-                instrument.segment
-            ),
-        });
-    }
-
     let instrument_id = parse_instrument_id(&instrument.exchange, &instrument.trading_symbol)?;
     let raw_symbol = instrument_id.symbol;
     // Kite reports zero tick and lot sizes for non-tradable spot indices. Nautilus requires
@@ -349,17 +394,7 @@ fn parse_futures_instrument(
     context: &DerivativeClassificationContext,
     ts_init: UnixNanos,
 ) -> CorrectnessResult<FuturesContract> {
-    if instrument.instrument_type != KiteInstrumentType::Future {
-        return Err(CorrectnessError::PredicateViolation {
-            message: format!(
-                "expected a futures instrument, received {:?}",
-                instrument.instrument_type
-            ),
-        });
-    }
-
-    let asset_class = context.derivative_asset_class(instrument)?;
-    let underlying = derivative_underlying(instrument)?;
+    let classified = context.classify_derivative(instrument)?;
     let expiry = instrument
         .expiry
         .ok_or_else(|| CorrectnessError::PredicateViolation {
@@ -369,18 +404,17 @@ fn parse_futures_instrument(
     let raw_symbol = instrument_id.symbol;
     let price_increment = parse_price_increment(instrument.tick_size)?;
     let lot_size = Quantity::from_decimal(Decimal::from(instrument.lot_size))?;
-    let currency = derivative_currency(asset_class, underlying)?;
     let expiration_ns = derivative_expiration_ns(expiry)?;
 
     FuturesContract::build_checked(
         instrument_id,
         raw_symbol,
-        asset_class,
+        classified.kind.asset_class(),
         None,
-        underlying.into(),
+        classified.underlying.into(),
         UnixNanos::default(),
         expiration_ns,
-        currency,
+        classified.kind.currency(),
         price_increment.precision,
         price_increment,
         Quantity::from(1),
@@ -400,20 +434,11 @@ fn parse_futures_instrument(
 
 fn parse_option_instrument(
     instrument: &KiteInstrument,
+    option_kind: OptionKind,
     context: &DerivativeClassificationContext,
     ts_init: UnixNanos,
 ) -> CorrectnessResult<OptionContract> {
-    let option_kind = match instrument.instrument_type {
-        KiteInstrumentType::CallOption => OptionKind::Call,
-        KiteInstrumentType::PutOption => OptionKind::Put,
-        instrument_type => {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!("expected an option instrument, received {instrument_type:?}"),
-            });
-        }
-    };
-    let asset_class = context.derivative_asset_class(instrument)?;
-    let underlying = derivative_underlying(instrument)?;
+    let classified = context.classify_derivative(instrument)?;
     let expiry = instrument
         .expiry
         .ok_or_else(|| CorrectnessError::PredicateViolation {
@@ -429,48 +454,40 @@ fn parse_option_instrument(
     let strike_price = Price::from_decimal(strike)?;
     let price_increment = parse_price_increment(instrument.tick_size)?;
     let lot_size = Quantity::from_decimal(Decimal::from(instrument.lot_size))?;
-    let currency = derivative_currency(asset_class, underlying)?;
+    let currency = classified.kind.currency();
     let expiration_ns = derivative_expiration_ns(expiry)?;
 
-    let market = (underlying_venue(&instrument.exchange), asset_class);
-    let (underlying_instrument_id, settlement_type) = match market {
-        (Some(cash_venue @ (VENUE_NSE | VENUE_BSE)), AssetClass::Index) => {
-            let symbol = INDEX_DERIVATIVE_ALIASES
-                .iter()
-                .find_map(|&(venue, root, symbol)| {
-                    (venue == cash_venue && root == underlying).then_some(symbol)
-                })
-                .unwrap_or(underlying);
-            let underlying_id = context
-                .index_underlyings
-                .contains(&(cash_venue.to_owned(), symbol.to_owned()))
-                .then(|| parse_instrument_id(cash_venue, symbol))
-                .transpose()?;
-            (underlying_id, Some(SettlementType::Cash))
-        }
-        (Some(cash_venue @ (VENUE_NSE | VENUE_BSE)), AssetClass::Equity) => (
-            Some(parse_instrument_id(cash_venue, underlying)?),
-            Some(SettlementType::Physical),
-        ),
-        (Some(VENUE_CDS), AssetClass::FX) => (None, Some(SettlementType::Cash)),
-        _ => (None, None),
-    };
-
-    let (premium_style, exercise_style) = match market {
-        (Some(VENUE_NSE | VENUE_BSE), AssetClass::Index | AssetClass::Equity)
-        | (Some(VENUE_CDS), AssetClass::FX) => (
-            Some(OptionPremiumStyle::Upfront),
-            Some(ExerciseStyle::European),
-        ),
-        _ => (None, None),
-    };
+    let (underlying_instrument_id, settlement_type, premium_style, exercise_style) =
+        match classified.kind {
+            UnderlyingKind::CashIndex { index_id } => (
+                index_id,
+                Some(SettlementType::Cash),
+                Some(OptionPremiumStyle::Upfront),
+                Some(ExerciseStyle::European),
+            ),
+            UnderlyingKind::Equity { cash_venue } => (
+                Some(parse_instrument_id(cash_venue, classified.underlying)?),
+                Some(SettlementType::Physical),
+                Some(OptionPremiumStyle::Upfront),
+                Some(ExerciseStyle::European),
+            ),
+            UnderlyingKind::Fx { .. } => (
+                None,
+                Some(SettlementType::Cash),
+                Some(OptionPremiumStyle::Upfront),
+                Some(ExerciseStyle::European),
+            ),
+            UnderlyingKind::Index | UnderlyingKind::Debt | UnderlyingKind::Commodity => {
+                (None, None, None, None)
+            }
+        };
 
     OptionContract::build_checked(
         instrument_id,
         raw_symbol,
-        asset_class,
+        classified.kind.asset_class(),
         None,
-        underlying.into(),
+        classified.underlying.into(),
         underlying_instrument_id,
         option_kind,
         strike_price,
@@ -503,20 +520,6 @@ fn parse_equity_instrument(
     instrument: &KiteInstrument,
     ts_init: UnixNanos,
 ) -> CorrectnessResult<Equity> {
-    if instrument.instrument_type != KiteInstrumentType::Equity {
-        return Err(CorrectnessError::PredicateViolation {
-            message: format!(
-                "expected an equity instrument, received {:?}",
-                instrument.instrument_type
-            ),
-        });
-    }
-    if instrument.segment == INDICES_SEGMENT {
-        return Err(CorrectnessError::PredicateViolation {
-            message: "index record cannot be parsed as an equity".to_owned(),
-        });
-    }
-
     let instrument_id = parse_instrument_id(&instrument.exchange, &instrument.trading_symbol)?;
     let raw_symbol = instrument_id.symbol;
     let price_increment = parse_price_increment(instrument.tick_size)?;
@@ -560,18 +563,6 @@ fn derivative_underlying(instrument: &KiteInstrument) -> CorrectnessResult<&str>
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CorrectnessError::PredicateViolation {
             message: "derivative instrument has no underlying name".to_owned(),
-        })
-}
-
-fn derivative_currency(asset_class: AssetClass, underlying: &str) -> CorrectnessResult<Currency> {
-    if asset_class != AssetClass::FX {
-        return Ok(Currency::INR());
-    }
-
-    parse_currency_pair(underlying)
-        .map(|(_, quote_currency)| quote_currency)
-        .ok_or_else(|| CorrectnessError::PredicateViolation {
-            message: format!("invalid currency pair {underlying}"),
         })
 }
 
@@ -764,62 +755,72 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
 
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "INFY26JULFUT",
                     Some("INFY"),
                     "NFO-FUT",
                     VENUE_NFO,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Equity
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "NIFTY26JULFUT",
                     Some("NIFTY"),
                     "NFO-FUT",
                     VENUE_NFO,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Index
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "SENSEX5026JULFUT",
                     Some("SENSEX50"),
                     "BFO-FUT",
                     VENUE_BFO,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Index
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "FOCIT26JULFUT",
                     Some("FOCIT"),
                     "BFO-FUT",
                     VENUE_BFO,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Index
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "NIFTYFPI26OCT1690PE",
                     Some("NIFTYFPI"),
                     "NFO-OPT",
                     VENUE_NFO,
                     KiteInstrumentType::PutOption,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Index
         );
     }
@@ -835,7 +836,7 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             KiteInstrumentType::Future,
         );
 
-        assert!(context.derivative_asset_class(&future).is_err());
+        assert!(context.classify_derivative(&future).is_err());
     }
 
     #[test]
@@ -850,38 +851,44 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
 
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "MCXBULLDEX26AUGFUT",
                     Some("MCXBULLDEX"),
                     "MCX-FUT",
                     VENUE_MCX,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Index
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "GOLD26AUGFUT",
                     Some("GOLD"),
                     "MCX-FUT",
                     VENUE_MCX,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Commodity
         );
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "COPPER26AUGFUT",
                     Some("COPPER"),
                     "NCO-FUT",
                     VENUE_NCO,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::Commodity
         );
     }
@@ -893,32 +900,36 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
         for underlying in ["633GS2035", "91DTB", "ONMIBOR"] {
             assert_eq!(
                 context
-                    .derivative_asset_class(&instrument(
+                    .classify_derivative(&instrument(
                         &format!("{underlying}26JULFUT"),
                         Some(underlying),
                         "CDS-FUT",
                         VENUE_CDS,
                         KiteInstrumentType::Future,
                     ))
-                    .unwrap(),
+                    .unwrap()
+                    .kind
+                    .asset_class(),
                 AssetClass::Debt
             );
         }
         assert_eq!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "USDINR26JULFUT",
                     Some("USDINR"),
                     "CDS-FUT",
                     VENUE_CDS,
                     KiteInstrumentType::Future,
                 ))
-                .unwrap(),
+                .unwrap()
+                .kind
+                .asset_class(),
             AssetClass::FX
         );
         assert!(
             context
-                .derivative_asset_class(&instrument(
+                .classify_derivative(&instrument(
                     "UNKNOWN26JULFUT",
                     Some("UNKNOWN"),
                     "CDS-FUT",
@@ -969,7 +980,8 @@ instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick
             option.expiry = Some(Date::new(2026, 7, 30).unwrap());
             option.strike = Some(dec!(1.25));
 
-            let parsed = parse_option_instrument(&option, &context, 42.into()).unwrap();
+            let parsed =
+                parse_option_instrument(&option, option_kind, &context, 42.into()).unwrap();
 
             assert_eq!(parsed.option_kind, option_kind);
             assert_eq!(parsed.strike_price, Price::from("1.25"));
