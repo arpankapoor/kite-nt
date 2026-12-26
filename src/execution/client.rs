@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use nautilus_common::cache::Cache;
+use nautilus_common::cache::{Cache, OrderRef};
 use nautilus_common::clients::ExecutionClient;
 use nautilus_common::live::sender::EventSender;
 use nautilus_common::live::{get_data_event_sender, get_exec_event_sender};
@@ -511,15 +511,7 @@ impl ExecutionClient for KiteExecutionClient {
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let cache = self.core.cache();
-        let orders = cache.orders_open(
-            Some(&self.core.venue),
-            Some(&cmd.instrument_id),
-            Some(&cmd.strategy_id),
-            Some(&self.core.account_id),
-            cmd.order_side,
-        );
-
-        for order in orders {
+        for order in open_orders_for_cancel_all(&cache, self.core.account_id, &cmd) {
             let Some(venue_order_id) = order.venue_order_id() else {
                 tracing::warn!(
                     client_order_id = %order.client_order_id(),
@@ -927,6 +919,24 @@ impl ExecutionClient for KiteExecutionClient {
     }
 }
 
+/// Returns the open orders matching a cancel-all command for this account.
+///
+/// Nautilus indexes orders by exchange (e.g. NSE), so filtering by the adapter venue
+/// KITE would exclude them. The instrument ID already specifies the exchange.
+fn open_orders_for_cancel_all<'a>(
+    cache: &'a Cache,
+    account_id: AccountId,
+    cmd: &CancelAllOrders,
+) -> Vec<OrderRef<'a>> {
+    cache.orders_open_refs(
+        None,
+        Some(&cmd.instrument_id),
+        Some(&cmd.strategy_id),
+        Some(&account_id),
+        cmd.order_side,
+    )
+}
+
 fn reconcile_fills(
     mut trades: Vec<KiteTradeRecord>,
     cmd: &GenerateFillReports,
@@ -1264,19 +1274,59 @@ fn instruments_get<'a>(
 mod tests {
     use std::collections::HashMap;
 
-    use nautilus_common::messages::execution::GenerateFillReports;
+    use nautilus_common::cache::Cache;
+    use nautilus_common::messages::execution::{CancelAllOrders, GenerateFillReports};
     use nautilus_core::{Params, UUID4, UnixNanos};
-    use nautilus_model::enums::PositionSide;
+    use nautilus_model::enums::{OrderSide, OrderType, PositionSide};
     use nautilus_model::instruments::InstrumentAny;
     use nautilus_model::instruments::stubs::option_contract_appl;
+    use nautilus_model::orders::stubs::TestOrderEventStubs;
+    use nautilus_model::orders::{Order, OrderTestBuilder};
     use nautilus_model::reports::PositionStatusReport;
-    use nautilus_model::types::{Currency, Quantity};
+    use nautilus_model::types::{Currency, Price, Quantity};
     use rust_decimal::dec;
     use serde_json::json;
 
-    use super::{merge_position_report, reconcile_fills};
+    use super::{merge_position_report, open_orders_for_cancel_all, reconcile_fills};
     use crate::common::consts::{VENUE_MCX, VENUE_NFO, VENUE_NSE};
     use crate::execution::models::{KiteProduct, KiteTradeRecord, KiteTransactionType};
+
+    #[test]
+    fn cancel_all_filters_nse_orders_by_strategy() {
+        let mut cache = Cache::default();
+        let account_id = "KITE-001".into();
+        let instrument_id = "INFY.NSE".into();
+        for (id, strategy) in [("O-1", "S-001"), ("O-2", "S-002")] {
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(id.into())
+                .strategy_id(strategy.into())
+                .instrument_id(instrument_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(10))
+                .price(Price::from("1500.00"))
+                .build();
+            let accepted = TestOrderEventStubs::accepted(&order, account_id, id.into());
+            order.apply(accepted).unwrap();
+            cache.add_order(order, None, None, false).unwrap();
+        }
+
+        let cmd = CancelAllOrders::new(
+            "TRADER-001".into(),
+            None,
+            "S-001".into(),
+            instrument_id,
+            Some(OrderSide::Buy),
+            UUID4::new(),
+            1.into(),
+            None,
+            None,
+        );
+        let targets = open_orders_for_cancel_all(&cache, account_id, &cmd);
+        let [target] = targets.as_slice() else {
+            panic!("expected one cancellation target");
+        };
+        assert_eq!(target.client_order_id().as_str(), "O-1");
+    }
 
     #[test]
     fn flat_position_preserves_holding_quantity_and_entry_price() {
