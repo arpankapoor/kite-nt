@@ -16,7 +16,7 @@ use nautilus_core::correctness::CorrectnessError;
 use nautilus_core::datetime::datetime_to_unix_nanos;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{AtomicMap, UnixNanos};
-use nautilus_live::task::{TaskGroup, TaskRef};
+use nautilus_live::task::TaskRef;
 use nautilus_model::data::bar::get_bar_interval_ns;
 use nautilus_model::data::{BarType, DataType};
 use nautilus_model::identifiers::{ClientId, InstrumentId, Venue};
@@ -25,9 +25,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::common::consts::{INDIA_TIME_ZONE, KITE};
-use crate::common::tasks::{
-    combine_disconnect_results, finish_tasks, prepare_tasks, ws_stream_is_running,
-};
+use crate::common::tasks::{ClientTasks, combine_disconnect_results, ws_stream_is_running};
 use crate::config::KiteDataClientConfig;
 use crate::data_types::{KITE_OPEN_INTEREST_TYPE, register_kite_custom_data};
 use crate::http::client::{HistoricalCandleRequest, KiteHttpClient};
@@ -92,7 +90,7 @@ pub(crate) struct KiteDataClient {
     client_id: ClientId,
     http_client: KiteHttpClient,
     ws_client: KiteWsClient,
-    tasks: TaskGroup,
+    tasks: ClientTasks,
     ws_stream_task: Option<TaskRef>,
     is_connected: bool,
     data_sender: EventSender<DataEvent>,
@@ -110,7 +108,7 @@ impl KiteDataClient {
             client_id,
             http_client: config.http_client,
             ws_client: config.ws_client,
-            tasks: TaskGroup::new(),
+            tasks: ClientTasks::new(),
             ws_stream_task: None,
             is_connected: false,
             data_sender: get_data_event_sender(),
@@ -159,12 +157,16 @@ impl KiteDataClient {
         let subscriptions = Arc::clone(&self.subscriptions);
         let data_sender = self.data_sender.clone();
 
-        self.ws_stream_task = Some(self.tasks.spawn_named("Kite data WebSocket", async move {
-            if let Err(error) = run_ws_stream(stream, instruments, subscriptions, data_sender).await
-            {
-                tracing::warn!(%error, "Kite data WebSocket stream failed");
-            }
-        })?);
+        self.ws_stream_task = Some(self.tasks.session.spawn_named(
+            "Kite data WebSocket",
+            async move {
+                if let Err(error) =
+                    run_ws_stream(stream, instruments, subscriptions, data_sender).await
+                {
+                    tracing::warn!(%error, "Kite data WebSocket stream failed");
+                }
+            },
+        )?);
         Ok(())
     }
 
@@ -577,7 +579,7 @@ impl DataClient for KiteDataClient {
         let limit = request.limit;
         let single_series = requests.len() == 1;
 
-        self.tasks.spawn(async move {
+        self.tasks.command.spawn(async move {
             let mut failures = Vec::new();
             for req in requests {
                 let bar_type = req.bar_type;
@@ -656,7 +658,7 @@ impl DataClient for KiteDataClient {
             tracing::warn!("Cleaning up terminated Kite WebSocket stream before reconnecting");
             self.disconnect().await?;
         }
-        prepare_tasks(&self.tasks).await?;
+        self.tasks.prepare().await?;
 
         register_kite_custom_data();
         self.bootstrap_instruments().await?;
@@ -676,7 +678,7 @@ impl DataClient for KiteDataClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
         let close_result = self.ws_client.disconnect_data().await;
-        let tasks_result = finish_tasks(&self.tasks).await;
+        let tasks_result = self.tasks.finish_shutdown().await;
         self.ws_stream_task = None;
         self.instruments = Arc::new(InstrumentRegistry::default());
         self.subscriptions.store(Default::default());

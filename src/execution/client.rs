@@ -18,7 +18,7 @@ use nautilus_common::messages::{DataEvent, ExecutionEvent};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::execution::failure::CommandFailure;
-use nautilus_live::task::{TaskGroup, TaskRef};
+use nautilus_live::task::TaskRef;
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{OmsType, PositionSide};
@@ -35,9 +35,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::common::consts::INDIA_TIME_ZONE;
 use crate::common::parse::parse_instrument_id;
-use crate::common::tasks::{
-    combine_disconnect_results, finish_tasks, prepare_tasks, ws_stream_is_running,
-};
+use crate::common::tasks::{ClientTasks, combine_disconnect_results, ws_stream_is_running};
 use crate::config::KiteExecutionClientConfig;
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{
@@ -67,7 +65,7 @@ pub(crate) struct KiteExecutionClient {
     data_sender: EventSender<DataEvent>,
     http_client: KiteHttpClient,
     ws_client: KiteWsClient,
-    tasks: TaskGroup,
+    tasks: ClientTasks,
     ws_stream_task: Option<TaskRef>,
     instruments: Arc<HashMap<InstrumentId, InstrumentAny>>,
     instrument_store: Option<Arc<dyn KiteInstrumentStore>>,
@@ -89,7 +87,7 @@ impl KiteExecutionClient {
             data_sender: get_data_event_sender(),
             http_client: config.http_client,
             ws_client: config.ws_client,
-            tasks: TaskGroup::new(),
+            tasks: ClientTasks::new(),
             ws_stream_task: None,
             instruments: Arc::new(HashMap::new()),
             instrument_store: config.instrument_store,
@@ -181,7 +179,7 @@ impl KiteExecutionClient {
             self.core.account_id,
             self.emitter.clone(),
         );
-        self.ws_stream_task = Some(self.tasks.spawn_named(
+        self.ws_stream_task = Some(self.tasks.session.spawn_named(
             "Kite execution WebSocket",
             async move {
                 if let Err(error) = future.await {
@@ -196,7 +194,7 @@ impl KiteExecutionClient {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(error) = self.tasks.spawn(future) {
+        if let Err(error) = self.tasks.command.spawn(future) {
             tracing::warn!(%error, "Skipping Kite {description} after shutdown began");
         }
     }
@@ -416,7 +414,7 @@ impl ExecutionClient for KiteExecutionClient {
             tracing::warn!("Cleaning up terminated Kite execution stream before reconnecting");
             self.disconnect().await?;
         }
-        prepare_tasks(&self.tasks).await?;
+        self.tasks.prepare().await?;
 
         let (margins, positions, holdings, orders) = tokio::try_join!(
             self.http_client.get_user_margins(),
@@ -444,7 +442,7 @@ impl ExecutionClient for KiteExecutionClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
         let close_result = self.ws_client.disconnect_execution().await;
-        let tasks_result = finish_tasks(&self.tasks).await;
+        let tasks_result = self.tasks.finish_shutdown().await;
         self.ws_stream_task = None;
         self.core.clear_session_established();
 
