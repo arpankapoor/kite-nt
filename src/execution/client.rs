@@ -33,8 +33,10 @@ use rust_decimal::Decimal;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::common::consts::{CLIENT_TASK_ABORT_TIMEOUT, CLIENT_TASK_GRACEFUL_TIMEOUT};
 use crate::common::parse::parse_instrument_id;
+use crate::common::tasks::{
+    combine_disconnect_results, finish_tasks, prepare_tasks, ws_stream_is_running,
+};
 use crate::config::KiteExecutionClientConfig;
 use crate::execution::charges::{KiteChargesError, fill_commission};
 use crate::execution::models::{
@@ -185,10 +187,6 @@ impl KiteExecutionClient {
         Ok(())
     }
 
-    fn ws_stream_is_running(&self) -> bool {
-        self.ws_stream_task.as_ref().is_some_and(TaskRef::is_active)
-    }
-
     fn spawn_command<F>(&self, description: &'static str, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -196,22 +194,6 @@ impl KiteExecutionClient {
         if let Err(error) = self.tasks.spawn(future) {
             tracing::warn!(%error, "Skipping Kite {description} after shutdown began");
         }
-    }
-
-    async fn finish_tasks(&self) -> anyhow::Result<()> {
-        self.tasks
-            .finish_shutdown(CLIENT_TASK_GRACEFUL_TIMEOUT, CLIENT_TASK_ABORT_TIMEOUT)
-            .await?;
-        Ok(())
-    }
-
-    async fn prepare_tasks(&self) -> anyhow::Result<()> {
-        if !self.tasks.is_open() {
-            self.tasks.begin_shutdown();
-            self.finish_tasks().await?;
-            self.tasks.start_generation()?;
-        }
-        Ok(())
     }
 
     async fn await_account_registered(&self) -> anyhow::Result<()> {
@@ -349,7 +331,7 @@ impl KiteExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KiteExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.session_established() && self.ws_stream_is_running()
+        self.core.session_established() && ws_stream_is_running(self.ws_stream_task.as_ref())
     }
 
     fn client_id(&self) -> ClientId {
@@ -429,7 +411,7 @@ impl ExecutionClient for KiteExecutionClient {
             tracing::warn!("Cleaning up terminated Kite execution stream before reconnecting");
             self.disconnect().await?;
         }
-        self.prepare_tasks().await?;
+        prepare_tasks(&self.tasks).await?;
 
         let (margins, positions, holdings, orders) = tokio::try_join!(
             self.http_client.get_user_margins(),
@@ -457,18 +439,11 @@ impl ExecutionClient for KiteExecutionClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
         let close_result = self.ws_client.disconnect_execution().await;
-        let tasks_result = self.finish_tasks().await;
+        let tasks_result = finish_tasks(&self.tasks).await;
         self.ws_stream_task = None;
         self.core.clear_session_established();
 
-        match (close_result, tasks_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) => Err(error.into()),
-            (Ok(()), Err(error)) => Err(error),
-            (Err(close_error), Err(tasks_error)) => {
-                Err(tasks_error.context(format!("Kite WebSocket close also failed: {close_error}")))
-            }
-        }
+        combine_disconnect_results(close_result, tasks_result)
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {

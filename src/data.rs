@@ -24,8 +24,9 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::common::consts::{
-    CLIENT_TASK_ABORT_TIMEOUT, CLIENT_TASK_GRACEFUL_TIMEOUT, INDIA_TIME_ZONE, KITE,
+use crate::common::consts::{INDIA_TIME_ZONE, KITE};
+use crate::common::tasks::{
+    combine_disconnect_results, finish_tasks, prepare_tasks, ws_stream_is_running,
 };
 use crate::config::KiteDataClientConfig;
 use crate::data_types::{KITE_OPEN_INTEREST_TYPE, register_kite_custom_data};
@@ -266,26 +267,6 @@ impl KiteDataClient {
         self.ws_client
             .set_mode(KiteWebSocketMode::Full, vec![token])
     }
-
-    fn ws_stream_is_running(&self) -> bool {
-        self.ws_stream_task.as_ref().is_some_and(TaskRef::is_active)
-    }
-
-    async fn finish_tasks(&self) -> anyhow::Result<()> {
-        self.tasks
-            .finish_shutdown(CLIENT_TASK_GRACEFUL_TIMEOUT, CLIENT_TASK_ABORT_TIMEOUT)
-            .await?;
-        Ok(())
-    }
-
-    async fn prepare_tasks(&self) -> anyhow::Result<()> {
-        if !self.tasks.is_open() {
-            self.tasks.begin_shutdown();
-            self.finish_tasks().await?;
-            self.tasks.start_generation()?;
-        }
-        Ok(())
-    }
 }
 
 fn unix_nanos_to_india_datetime(timestamp: UnixNanos) -> DateTime {
@@ -400,7 +381,7 @@ impl DataClient for KiteDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected && self.ws_stream_is_running()
+        self.is_connected && ws_stream_is_running(self.ws_stream_task.as_ref())
     }
 
     fn is_disconnected(&self) -> bool {
@@ -651,14 +632,14 @@ impl DataClient for KiteDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected && self.ws_stream_is_running() {
+        if self.is_connected && ws_stream_is_running(self.ws_stream_task.as_ref()) {
             return Ok(());
         }
         if self.is_connected {
             tracing::warn!("Cleaning up terminated Kite WebSocket stream before reconnecting");
             self.disconnect().await?;
         }
-        self.prepare_tasks().await?;
+        prepare_tasks(&self.tasks).await?;
 
         register_kite_custom_data();
         self.bootstrap_instruments().await?;
@@ -678,19 +659,12 @@ impl DataClient for KiteDataClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
         let close_result = self.ws_client.disconnect_data().await;
-        let tasks_result = self.finish_tasks().await;
+        let tasks_result = finish_tasks(&self.tasks).await;
         self.ws_stream_task = None;
         self.instruments = Arc::new(InstrumentRegistry::default());
         self.subscriptions.store(Default::default());
         self.is_connected = false;
 
-        match (close_result, tasks_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) => Err(error.into()),
-            (Ok(()), Err(error)) => Err(error),
-            (Err(close_error), Err(tasks_error)) => {
-                Err(tasks_error.context(format!("Kite WebSocket close also failed: {close_error}")))
-            }
-        }
+        combine_disconnect_results(close_result, tasks_result)
     }
 }
