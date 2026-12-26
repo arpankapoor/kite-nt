@@ -13,7 +13,7 @@ use crate::common::consts::{
     INDIA_TIME_ZONE, INSTRUMENT_TOKEN_INFO_KEY, VENUE_BFO, VENUE_BSE, VENUE_CDS, VENUE_MCX,
     VENUE_NCO, VENUE_NFO, VENUE_NSE,
 };
-use crate::http::client::KiteHttpClient;
+use crate::http::client::{KiteHttpClient, KiteInstrumentsError};
 use crate::http::error::KiteHttpError;
 use crate::http::models::{KiteInstrument, KiteInstrumentCsv};
 use crate::http::parse::parse_instruments_csv;
@@ -38,17 +38,26 @@ pub type KiteInstrumentFilter<'a> = dyn Fn(&KiteInstrument) -> bool + Send + Syn
 /// Failure while loading instruments from Kite or a configured snapshot store.
 #[derive(Debug, Error)]
 pub enum KiteInstrumentLoadError {
-    /// Kite HTTP request or instrument conversion failed.
+    /// Kite HTTP request failed.
     #[error(transparent)]
     Http(#[from] KiteHttpError),
 
     /// Snapshot storage failed.
-    #[error(transparent)]
+    #[error("instrument snapshot store failed")]
     Store(#[from] io::Error),
 
-    /// A stored instrument CSV could not be decoded.
+    /// An instrument CSV (from Kite or the snapshot store) could not be decoded.
     #[error(transparent)]
     Csv(#[from] csv::Error),
+}
+
+impl From<KiteInstrumentsError> for KiteInstrumentLoadError {
+    fn from(error: KiteInstrumentsError) -> Self {
+        match error {
+            KiteInstrumentsError::Http(error) => Self::Http(error),
+            KiteInstrumentsError::Csv(error) => Self::Csv(error),
+        }
+    }
 }
 
 /// Stores complete raw Kite instrument-master snapshots without imposing a storage backend.

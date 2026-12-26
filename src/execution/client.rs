@@ -29,7 +29,6 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 use nautilus_model::reports::{FillReport, OrderStatusReport, PositionStatusReport};
 use nautilus_model::types::{AccountBalance, MarginBalance, Quantity};
-use nautilus_network::retry::RetryError;
 use rust_decimal::Decimal;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -46,8 +45,8 @@ use crate::execution::parse::{
     parse_modify_order_request, parse_order_status_report, parse_order_update_report,
     parse_place_order_request, parse_position_status_report,
 };
-use crate::http::client::KiteHttpClient;
-use crate::http::error::{KiteException, KiteHttpError};
+use crate::http::client::{KiteCommandError, KiteHttpClient};
+use crate::http::error::KiteException;
 use crate::http::models::{KiteHolding, KitePositions, KiteUserMargins};
 use crate::instruments::{
     KiteInstrumentStore, exact_instrument_filter, load_instruments, validate_loaded_instruments,
@@ -1104,22 +1103,20 @@ fn emit_account_state(
     )
 }
 
-fn classify_command_failure(error: &KiteHttpError) -> CommandFailure {
+fn classify_command_failure(error: &KiteCommandError) -> CommandFailure {
     match error {
-        KiteHttpError::Form(_) | KiteHttpError::Correctness(_) => {
-            CommandFailure::not_sent(error.to_string())
+        KiteCommandError::Form(_) => CommandFailure::not_sent(error.to_string()),
+        KiteCommandError::Api(api)
+            if api.status < 500
+                && api.status != 429
+                && api.error_type != KiteException::Network =>
+        {
+            CommandFailure::venue_rejected(api.message.clone())
         }
-        KiteHttpError::Retry(RetryError::InvalidConfiguration { .. }) => {
-            CommandFailure::not_sent(error.to_string())
-        }
-        KiteHttpError::Api {
-            status,
-            error_type,
-            message,
-        } if *status < 500 && *status != 429 && *error_type != KiteException::Network => {
-            CommandFailure::venue_rejected(message.clone())
-        }
-        _ => CommandFailure::ambiguous(error.to_string()),
+        KiteCommandError::Api(_)
+        | KiteCommandError::Client(_)
+        | KiteCommandError::HttpStatus(_)
+        | KiteCommandError::Json(_) => CommandFailure::ambiguous(error.to_string()),
     }
 }
 

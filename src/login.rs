@@ -4,19 +4,63 @@ use std::collections::HashMap;
 
 use nautilus_core::hex;
 use nautilus_core::string::secret::SecretString;
-use nautilus_network::http::{HttpClient, HttpMethod, HttpRedirectPolicy, Url};
+use nautilus_network::http::{HttpClient, HttpClientError, HttpMethod, HttpRedirectPolicy, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use crate::common::consts::{KITE_VERSION, KITE_VERSION_HEADER};
 use crate::credential::{KiteAccessToken, KiteApiKey, KiteApiSecret, KiteRequestToken};
 use crate::http::consts::{CONTENT_TYPE_HEADER, FORM_CONTENT_TYPE, TIMEOUT_SECONDS};
-use crate::http::error::KiteHttpError;
-use crate::http::response::{decode, ensure_success};
+use crate::http::error::KiteApiError;
+use crate::http::response::{KiteResponseError, KiteStatusError, decode, ensure_success};
 use crate::urls::{api_url, join_login_url};
 
 const CONNECT_LOGIN_PATH: &str = "/connect/login";
 const TOKEN_EXCHANGE_PATH: &str = "/session/token";
+
+/// Failure while exchanging a Kite request token for an access token.
+#[derive(Debug, Error)]
+pub enum KiteTokenExchangeError {
+    /// Form request encoding failure.
+    #[error(transparent)]
+    Form(#[from] serde_urlencoded::ser::Error),
+
+    /// Nautilus HTTP client failure.
+    #[error(transparent)]
+    Client(#[from] HttpClientError),
+
+    /// Structured error returned by Kite Connect.
+    #[error(transparent)]
+    Api(#[from] KiteApiError),
+
+    /// Non-success response without a decodable Kite error body.
+    #[error("unexpected HTTP status {0}")]
+    HttpStatus(u16),
+
+    /// JSON response decoding failure.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl From<KiteStatusError> for KiteTokenExchangeError {
+    fn from(error: KiteStatusError) -> Self {
+        match error {
+            KiteStatusError::Api(error) => Self::Api(error),
+            KiteStatusError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
+
+impl From<KiteResponseError> for KiteTokenExchangeError {
+    fn from(error: KiteResponseError) -> Self {
+        match error {
+            KiteResponseError::Json(error) => Self::Json(error),
+            KiteResponseError::Api(error) => Self::Api(error),
+            KiteResponseError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
 
 /// Returns the URL where a user begins Kite Connect's [login flow].
 ///
@@ -40,7 +84,7 @@ pub async fn exchange_request_token(
     api_key: &KiteApiKey,
     api_secret: &KiteApiSecret,
     request_token: &KiteRequestToken,
-) -> Result<KiteAccessToken, KiteHttpError> {
+) -> Result<KiteAccessToken, KiteTokenExchangeError> {
     let checksum = checksum(api_key, api_secret, request_token);
     let body = serde_urlencoded::to_string([
         ("api_key", api_key.expose_secret()),

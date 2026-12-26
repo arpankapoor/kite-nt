@@ -8,11 +8,14 @@ use nautilus_core::correctness::CorrectnessError;
 use nautilus_model::data::BarType;
 use nautilus_model::identifiers::InstrumentId;
 use nautilus_model::instruments::{Instrument, InstrumentAny};
-use nautilus_network::http::{HttpClient, HttpMethod, HttpRedirectPolicy, HttpResponse};
+use nautilus_network::http::{
+    HttpClient, HttpClientError, HttpMethod, HttpRedirectPolicy, HttpResponse,
+};
 use nautilus_network::ratelimiter::quota::Quota;
 use nautilus_network::retry::{RetryManager, create_http_retry_manager};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use thiserror::Error;
 
 use crate::common::consts::{KITE_VERSION, KITE_VERSION_HEADER};
 use crate::credential::KiteSessionCredentials;
@@ -22,7 +25,7 @@ use crate::execution::models::{
     KitePlaceOrderRequest, KiteTradeRecord,
 };
 use crate::http::consts::{CONTENT_TYPE_HEADER, FORM_CONTENT_TYPE, TIMEOUT_SECONDS};
-use crate::http::error::{KiteException, KiteHttpError};
+use crate::http::error::{KiteApiError, KiteException, KiteHttpError};
 use crate::http::models::{
     KiteBasketMargins, KiteCandleInterval, KiteHistoricalCandle, KiteHistoricalCandleData,
     KiteHolding, KiteInstrumentCsv, KiteLtpQuote, KiteMarketQuote, KiteOhlcQuote, KiteOrderCharges,
@@ -30,7 +33,7 @@ use crate::http::models::{
     KiteUserMargins, KiteUserProfile,
 };
 use crate::http::parse::{candle_interval, parse_historical_candles, parse_instruments_csv};
-use crate::http::response::{decode, ensure_success};
+use crate::http::response::{KiteResponseError, KiteStatusError, decode, ensure_success};
 use crate::instruments::{KiteInstrumentFilter, instrument_token};
 use crate::urls::api_url;
 
@@ -59,6 +62,117 @@ const HISTORICAL_QUOTA: Quota = Quota::per_second(NonZeroU32::new(3).unwrap()).u
 
 const HISTORICAL_QUERY_DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const READ_OPERATION_NAME: &str = "Kite read request";
+
+/// Failure while sending an order command to Kite Connect.
+#[derive(Debug, Error)]
+pub enum KiteCommandError {
+    /// Form request encoding failure.
+    #[error(transparent)]
+    Form(#[from] serde_urlencoded::ser::Error),
+
+    /// Nautilus HTTP client failure.
+    #[error(transparent)]
+    Client(#[from] HttpClientError),
+
+    /// Structured error returned by Kite Connect.
+    #[error(transparent)]
+    Api(#[from] KiteApiError),
+
+    /// Non-success response without a decodable Kite error body.
+    #[error("unexpected HTTP status {0}")]
+    HttpStatus(u16),
+
+    /// JSON response decoding failure.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+/// Failure while downloading or decoding Kite's instrument master.
+#[derive(Debug, Error)]
+pub enum KiteInstrumentsError {
+    /// HTTP request failure while fetching the instrument CSV.
+    #[error(transparent)]
+    Http(#[from] KiteHttpError),
+
+    /// Instrument CSV decoding failure.
+    #[error(transparent)]
+    Csv(#[from] csv::Error),
+}
+
+/// Failure while fetching or converting Kite historical candles.
+#[derive(Debug, Error)]
+pub enum KiteHistoricalCandlesError {
+    /// HTTP request failure while fetching historical candles.
+    #[error(transparent)]
+    Http(#[from] KiteHttpError),
+
+    /// Request validation or Nautilus bar/open-interest conversion failure.
+    #[error(transparent)]
+    Correctness(#[from] CorrectnessError),
+}
+
+/// Narrow error returned by `send_authenticated_request`, which neither encodes
+/// form/JSON bodies nor decodes success payloads.
+#[derive(Debug, Error)]
+enum KiteRawError {
+    #[error(transparent)]
+    Client(#[from] HttpClientError),
+
+    #[error(transparent)]
+    Api(#[from] KiteApiError),
+
+    #[error("unexpected HTTP status {0}")]
+    HttpStatus(u16),
+}
+
+impl From<KiteResponseError> for KiteHttpError {
+    fn from(error: KiteResponseError) -> Self {
+        match error {
+            KiteResponseError::Json(error) => Self::Json(error),
+            KiteResponseError::Api(error) => Self::Api(error),
+            KiteResponseError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
+
+impl From<KiteResponseError> for KiteCommandError {
+    fn from(error: KiteResponseError) -> Self {
+        match error {
+            KiteResponseError::Json(error) => Self::Json(error),
+            KiteResponseError::Api(error) => Self::Api(error),
+            KiteResponseError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
+
+impl From<KiteStatusError> for KiteRawError {
+    fn from(error: KiteStatusError) -> Self {
+        match error {
+            KiteStatusError::Api(error) => Self::Api(error),
+            KiteStatusError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
+
+impl From<KiteRawError> for KiteHttpError {
+    fn from(error: KiteRawError) -> Self {
+        match error {
+            KiteRawError::Client(error) => Self::Client(error),
+            KiteRawError::Api(error) => Self::Api(error),
+            KiteRawError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
+
+impl From<KiteRawError> for KiteCommandError {
+    fn from(error: KiteRawError) -> Self {
+        match error {
+            KiteRawError::Client(error) => Self::Client(error),
+            KiteRawError::Api(error) => Self::Api(error),
+            KiteRawError::HttpStatus(status) => Self::HttpStatus(status),
+        }
+    }
+}
 
 /// Authenticated Kite Connect client with Nautilus domain conversions.
 #[derive(Clone, Debug)]
@@ -116,7 +230,7 @@ impl KiteHttpClient {
     pub async fn get_instruments(
         &self,
         filter: Option<&KiteInstrumentFilter<'_>>,
-    ) -> Result<(Vec<InstrumentAny>, KiteInstrumentCsv), KiteHttpError> {
+    ) -> Result<(Vec<InstrumentAny>, KiteInstrumentCsv), KiteInstrumentsError> {
         let csv = self.get_instruments_csv().await?;
         let instruments = parse_instruments_csv(&csv, filter)?;
         Ok((instruments, csv))
@@ -138,7 +252,7 @@ impl KiteHttpClient {
         to: DateTime,
         continuous: bool,
         limit: Option<NonZeroUsize>,
-    ) -> Result<KiteHistoricalData, KiteHttpError> {
+    ) -> Result<KiteHistoricalData, KiteHistoricalCandlesError> {
         if bar_type.instrument_id() != instrument.id() {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!(
@@ -342,7 +456,7 @@ impl KiteHttpClient {
         &self,
         variety: KiteOrderVariety,
         request: &KitePlaceOrderRequest,
-    ) -> Result<KitePlaceOrderData, KiteHttpError> {
+    ) -> Result<KitePlaceOrderData, KiteCommandError> {
         let path = format!("{ORDERS_PATH}/{}", variety.as_str());
         self.send_form_request(HttpMethod::POST, &path, request)
             .await
@@ -356,7 +470,7 @@ impl KiteHttpClient {
         variety: KiteOrderVariety,
         order_id: &str,
         request: &KiteModifyOrderRequest,
-    ) -> Result<String, KiteHttpError> {
+    ) -> Result<String, KiteCommandError> {
         let path = format!("{ORDERS_PATH}/{}/{order_id}", variety.as_str());
         let data: KiteOrderIdData = self
             .send_form_request(HttpMethod::PUT, &path, request)
@@ -375,7 +489,7 @@ impl KiteHttpClient {
         variety: KiteOrderVariety,
         order_id: &str,
         parent_order_id: Option<&str>,
-    ) -> Result<String, KiteHttpError> {
+    ) -> Result<String, KiteCommandError> {
         let path = format!("{ORDERS_PATH}/{}/{order_id}", variety.as_str());
         let data: KiteOrderIdData = match parent_order_id {
             Some(parent_order_id) => {
@@ -478,7 +592,11 @@ impl KiteHttpClient {
             .retry_manager
             .invocation(
                 READ_OPERATION_NAME,
-                || self.send_authenticated_request(request),
+                || async {
+                    self.send_authenticated_request(request)
+                        .await
+                        .map_err(KiteHttpError::from)
+                },
                 should_retry_read,
                 KiteHttpError::Retry,
             )
@@ -496,7 +614,7 @@ impl KiteHttpClient {
         T: DeserializeOwned,
     {
         let response = self.get_raw(path, params, rate_limit_key).await?;
-        decode(response)
+        Ok(decode(response)?)
     }
 
     async fn send_form_request<T, F>(
@@ -504,7 +622,7 @@ impl KiteHttpClient {
         method: HttpMethod,
         path: &str,
         form: &F,
-    ) -> Result<T, KiteHttpError>
+    ) -> Result<T, KiteCommandError>
     where
         T: DeserializeOwned,
         F: Serialize,
@@ -547,7 +665,7 @@ impl KiteHttpClient {
         };
         let response = self.send_with_retry(&request).await?;
 
-        decode(response)
+        Ok(decode(response)?)
     }
 
     async fn send_command_request<T>(
@@ -555,7 +673,7 @@ impl KiteHttpClient {
         method: HttpMethod,
         path: &str,
         body: Option<KiteHttpRequestBody<'_>>,
-    ) -> Result<T, KiteHttpError>
+    ) -> Result<T, KiteCommandError>
     where
         T: DeserializeOwned,
     {
@@ -568,7 +686,7 @@ impl KiteHttpClient {
         };
         let response = self.send_authenticated_request(&request).await?;
 
-        decode(response)
+        Ok(decode(response)?)
     }
 
     async fn get_historical_candles_once(
@@ -623,7 +741,7 @@ impl KiteHttpClient {
     async fn send_authenticated_request(
         &self,
         request: &KiteHttpRequest<'_>,
-    ) -> Result<HttpResponse, KiteHttpError> {
+    ) -> Result<HttpResponse, KiteRawError> {
         let url = api_url(request.path).to_string();
         let mut headers =
             HashMap::from([(AUTHORIZATION_HEADER.to_owned(), self.authorization_header())]);
@@ -650,7 +768,7 @@ impl KiteHttpClient {
             )
             .await?;
 
-        ensure_success(response)
+        Ok(ensure_success(response)?)
     }
 }
 
@@ -695,9 +813,9 @@ fn historical_batches(
 
 fn should_retry_read(error: &KiteHttpError) -> bool {
     match error {
-        KiteHttpError::Api {
-            status, error_type, ..
-        } => *error_type == KiteException::Network || is_retryable_http_status(*status),
+        KiteHttpError::Api(api) => {
+            api.error_type == KiteException::Network || is_retryable_http_status(api.status)
+        }
         KiteHttpError::HttpStatus(status) => is_retryable_http_status(*status),
         _ => false,
     }
