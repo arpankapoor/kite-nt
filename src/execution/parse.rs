@@ -21,7 +21,7 @@ use crate::common::parse::{instrument_price, instrument_quantity};
 use crate::execution::models::{
     ExecutionMarket, KITE_PRODUCT_PARAM, KiteModifyOrderRequest, KiteOrderRecord, KiteOrderStatus,
     KiteOrderType, KiteOrderUpdate, KitePlaceOrderRequest, KiteProduct, KiteTradeRecord,
-    KiteValidity,
+    KiteTransactionType, KiteValidity,
 };
 use crate::http::models::{KiteHolding, KitePosition, KiteUserMargins};
 use crate::instruments::instrument_token;
@@ -34,7 +34,7 @@ pub(crate) enum KiteExecutionParseError {
     #[error("unsupported execution value: {0}")]
     Unsupported(String),
 
-    #[error("invalid Kite timestamp {value}: {source}")]
+    #[error("invalid Kite timestamp {value}")]
     InvalidTimestamp {
         value: DateTime,
         source: jiff::Error,
@@ -78,6 +78,31 @@ pub(crate) fn parse_account_state(
     Ok((balance, margin))
 }
 
+/// Common fields borrowed from a REST [`KiteOrderRecord`] or WebSocket [`KiteOrderUpdate`].
+///
+/// Lets both sources share one report-building path without exposing a nested wire struct.
+struct OrderSnapshot<'a> {
+    instrument_token: u32,
+    exchange: &'a str,
+    trading_symbol: &'a str,
+    order_id: &'a str,
+    transaction_type: KiteTransactionType,
+    order_type: KiteOrderType,
+    validity: KiteValidity,
+    status: &'a KiteOrderStatus,
+    quantity: u64,
+    filled_quantity: u64,
+    disclosed_quantity: u64,
+    price: Decimal,
+    trigger_price: Decimal,
+    average_price: Decimal,
+    order_timestamp: DateTime,
+    exchange_timestamp: Option<DateTime>,
+    exchange_update_timestamp: Option<DateTime>,
+    status_message: Option<&'a str>,
+    status_message_raw: Option<&'a str>,
+}
+
 pub(crate) fn parse_order_status_report(
     order: &KiteOrderRecord,
     instrument: &InstrumentAny,
@@ -85,66 +110,36 @@ pub(crate) fn parse_order_status_report(
     client_order_id: Option<ClientOrderId>,
     ts_init: UnixNanos,
 ) -> Result<OrderStatusReport, KiteExecutionParseError> {
-    validate_instrument(
-        instrument,
-        order.instrument_token,
-        &order.exchange,
-        &order.trading_symbol,
-    )?;
-    let (ts_accepted, ts_last) = parse_order_timestamps(
-        order.order_timestamp,
-        order.exchange_timestamp,
-        order.exchange_update_timestamp,
-    )?;
-    let mut report = OrderStatusReport::new(
-        account_id,
-        instrument.id(),
-        client_order_id,
-        VenueOrderId::new_checked(&order.order_id)?,
-        Some(order.transaction_type.into()),
-        order.order_type.into(),
-        order.validity.into(),
-        parse_order_status(&order.status, order.filled_quantity)?,
-        instrument_quantity(Decimal::from(order.quantity), instrument)?,
-        instrument_quantity(Decimal::from(order.filled_quantity), instrument)?,
-        ts_accepted,
-        ts_last,
-        ts_init,
-        None,
-    );
+    let snapshot = OrderSnapshot {
+        instrument_token: order.instrument_token,
+        exchange: &order.exchange,
+        trading_symbol: &order.trading_symbol,
+        order_id: &order.order_id,
+        transaction_type: order.transaction_type,
+        order_type: order.order_type,
+        validity: order.validity,
+        status: &order.status,
+        quantity: order.quantity,
+        filled_quantity: order.filled_quantity,
+        disclosed_quantity: order.disclosed_quantity,
+        price: order.price,
+        trigger_price: order.trigger_price,
+        average_price: order.average_price,
+        order_timestamp: order.order_timestamp,
+        exchange_timestamp: order.exchange_timestamp,
+        exchange_update_timestamp: order.exchange_update_timestamp,
+        status_message: order.status_message.as_deref(),
+        status_message_raw: order.status_message_raw.as_deref(),
+    };
+    let mut report =
+        parse_order_report(&snapshot, instrument, account_id, client_order_id, ts_init)?;
 
-    if !order.price.is_zero() {
-        report = report.with_price(instrument_price(order.price, instrument)?);
-    }
-    if !order.trigger_price.is_zero() {
-        report = report.with_trigger_price(instrument_price(order.trigger_price, instrument)?);
-    }
-    if !order.average_price.is_zero() {
-        report = report.with_avg_px(order.average_price);
-    }
-    if order.disclosed_quantity > 0 {
-        report = report.with_display_qty(instrument_quantity(
-            Decimal::from(order.disclosed_quantity),
-            instrument,
-        )?);
-    }
     if let (KiteValidity::TimeToLive, Some(minutes)) = (order.validity, order.validity_ttl) {
         let expiry = parse_datetime(order.order_timestamp)?
             .as_u64()
             .checked_add(u64::from(minutes) * NANOSECONDS_IN_MINUTE)
             .ok_or(KiteExecutionParseError::NumericRange)?;
         report = report.with_expire_time(UnixNanos::from(expiry));
-    }
-    if matches!(
-        order.status,
-        KiteOrderStatus::Cancelled | KiteOrderStatus::Rejected
-    ) && let Some(reason) = order
-        .status_message
-        .as_ref()
-        .or(order.status_message_raw.as_ref())
-    {
-        // Nautilus exposes one terminal-order reason field named `cancel_reason`.
-        report = report.with_cancel_reason(reason.clone());
     }
 
     Ok(report)
@@ -157,12 +152,6 @@ pub(crate) fn parse_order_update_report(
     client_order_id: Option<ClientOrderId>,
     ts_init: UnixNanos,
 ) -> Result<OrderStatusReport, KiteExecutionParseError> {
-    validate_instrument(
-        instrument,
-        update.instrument_token,
-        &update.exchange,
-        &update.trading_symbol,
-    )?;
     let status =
         update
             .status
@@ -170,53 +159,88 @@ pub(crate) fn parse_order_update_report(
             .ok_or_else(|| KiteExecutionParseError::MissingOrderStatus {
                 order_id: update.order_id.clone(),
             })?;
+    let snapshot = OrderSnapshot {
+        instrument_token: update.instrument_token,
+        exchange: &update.exchange,
+        trading_symbol: &update.trading_symbol,
+        order_id: &update.order_id,
+        transaction_type: update.transaction_type,
+        order_type: update.order_type,
+        validity: update.validity,
+        status,
+        quantity: update.quantity,
+        filled_quantity: update.filled_quantity,
+        disclosed_quantity: update.disclosed_quantity,
+        price: update.price,
+        trigger_price: update.trigger_price,
+        average_price: update.average_price,
+        order_timestamp: update.order_timestamp,
+        exchange_timestamp: update.exchange_timestamp,
+        exchange_update_timestamp: update.exchange_update_timestamp,
+        status_message: update.status_message.as_deref(),
+        status_message_raw: update.status_message_raw.as_deref(),
+    };
+
+    parse_order_report(&snapshot, instrument, account_id, client_order_id, ts_init)
+}
+
+fn parse_order_report(
+    snapshot: &OrderSnapshot<'_>,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    client_order_id: Option<ClientOrderId>,
+    ts_init: UnixNanos,
+) -> Result<OrderStatusReport, KiteExecutionParseError> {
+    validate_instrument(
+        instrument,
+        snapshot.instrument_token,
+        snapshot.exchange,
+        snapshot.trading_symbol,
+    )?;
     let (ts_accepted, ts_last) = parse_order_timestamps(
-        update.order_timestamp,
-        update.exchange_timestamp,
-        update.exchange_update_timestamp,
+        snapshot.order_timestamp,
+        snapshot.exchange_timestamp,
+        snapshot.exchange_update_timestamp,
     )?;
     let mut report = OrderStatusReport::new(
         account_id,
         instrument.id(),
         client_order_id,
-        VenueOrderId::new_checked(&update.order_id)?,
-        Some(update.transaction_type.into()),
-        update.order_type.into(),
-        update.validity.into(),
-        parse_order_status(status, update.filled_quantity)?,
-        instrument_quantity(Decimal::from(update.quantity), instrument)?,
-        instrument_quantity(Decimal::from(update.filled_quantity), instrument)?,
+        VenueOrderId::new_checked(snapshot.order_id)?,
+        Some(snapshot.transaction_type.into()),
+        snapshot.order_type.into(),
+        snapshot.validity.into(),
+        parse_order_status(snapshot.status, snapshot.filled_quantity)?,
+        instrument_quantity(Decimal::from(snapshot.quantity), instrument)?,
+        instrument_quantity(Decimal::from(snapshot.filled_quantity), instrument)?,
         ts_accepted,
         ts_last,
         ts_init,
         None,
     );
 
-    if !update.price.is_zero() {
-        report = report.with_price(instrument_price(update.price, instrument)?);
+    if !snapshot.price.is_zero() {
+        report = report.with_price(instrument_price(snapshot.price, instrument)?);
     }
-    if !update.trigger_price.is_zero() {
-        report = report.with_trigger_price(instrument_price(update.trigger_price, instrument)?);
+    if !snapshot.trigger_price.is_zero() {
+        report = report.with_trigger_price(instrument_price(snapshot.trigger_price, instrument)?);
     }
-    if !update.average_price.is_zero() {
-        report = report.with_avg_px(update.average_price);
+    if !snapshot.average_price.is_zero() {
+        report = report.with_avg_px(snapshot.average_price);
     }
-    if update.disclosed_quantity > 0 {
+    if snapshot.disclosed_quantity > 0 {
         report = report.with_display_qty(instrument_quantity(
-            Decimal::from(update.disclosed_quantity),
+            Decimal::from(snapshot.disclosed_quantity),
             instrument,
         )?);
     }
     if matches!(
-        status,
+        snapshot.status,
         KiteOrderStatus::Cancelled | KiteOrderStatus::Rejected
-    ) && let Some(reason) = update
-        .status_message
-        .as_ref()
-        .or(update.status_message_raw.as_ref())
+    ) && let Some(reason) = snapshot.status_message.or(snapshot.status_message_raw)
     {
         // Nautilus exposes one terminal-order reason field named `cancel_reason`.
-        report = report.with_cancel_reason(reason.clone());
+        report = report.with_cancel_reason(reason.to_owned());
     }
 
     Ok(report)
