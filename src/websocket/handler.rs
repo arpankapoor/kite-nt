@@ -57,7 +57,7 @@ pub(crate) struct KiteWsFeedHandler {
     raw_rx: Option<tokio::sync::mpsc::UnboundedReceiver<KiteWsFrame>>,
     data_tx: Option<tokio::sync::mpsc::UnboundedSender<KiteWsDataEvent>>,
     execution_tx: Option<tokio::sync::mpsc::UnboundedSender<KiteWsExecutionEvent>>,
-    subscriptions: HashMap<u32, Option<KiteWebSocketMode>>,
+    subscriptions: HashMap<u32, KiteWebSocketMode>,
 }
 
 impl KiteWsFeedHandler {
@@ -308,7 +308,7 @@ impl KiteWsFeedHandler {
             .into_iter()
             .filter(|token| match self.subscriptions.entry(*token) {
                 Entry::Vacant(entry) => {
-                    entry.insert(None);
+                    entry.insert(KiteWebSocketMode::Quote);
                     true
                 }
                 Entry::Occupied(_) => false,
@@ -336,10 +336,10 @@ impl KiteWsFeedHandler {
                 let Some(configured_mode) = self.subscriptions.get_mut(token) else {
                     return false;
                 };
-                if *configured_mode == Some(mode) {
+                if *configured_mode == mode {
                     return false;
                 }
-                *configured_mode = Some(mode);
+                *configured_mode = mode;
                 true
             })
             .collect::<Vec<_>>();
@@ -366,9 +366,7 @@ impl KiteWsFeedHandler {
             let tokens = self
                 .subscriptions
                 .iter()
-                .filter_map(|(token, configured_mode)| {
-                    (*configured_mode == Some(mode)).then_some(*token)
-                })
+                .filter_map(|(token, configured_mode)| (*configured_mode == mode).then_some(*token))
                 .collect::<Vec<_>>();
             if !tokens.is_empty() {
                 self.send_request(KiteWsRequest::Mode(mode, tokens)).await;

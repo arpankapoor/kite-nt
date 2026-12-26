@@ -174,6 +174,18 @@ impl From<KiteRawError> for KiteCommandError {
     }
 }
 
+/// Pre-validated parameters for fetching historical candles without repeating instrument checks.
+pub(crate) struct HistoricalCandleRequest<'a> {
+    pub(crate) instrument: &'a InstrumentAny,
+    pub(crate) instrument_token: u32,
+    pub(crate) bar_type: BarType,
+    pub(crate) interval: KiteCandleInterval,
+    pub(crate) from: DateTime,
+    pub(crate) to: DateTime,
+    pub(crate) continuous: bool,
+    pub(crate) limit: Option<NonZeroUsize>,
+}
+
 /// Authenticated Kite Connect client with Nautilus domain conversions.
 #[derive(Clone, Debug)]
 pub struct KiteHttpClient {
@@ -264,20 +276,35 @@ impl KiteHttpClient {
             .into());
         }
 
-        let interval = candle_interval(bar_type, instrument)?;
-        let instrument_token = instrument_token(instrument)?;
+        let request = HistoricalCandleRequest {
+            instrument,
+            instrument_token: instrument_token(instrument)?,
+            bar_type,
+            interval: candle_interval(bar_type, instrument)?,
+            from,
+            to,
+            continuous,
+            limit,
+        };
+        self.fetch_historical_candles(request).await
+    }
+
+    pub(crate) async fn fetch_historical_candles(
+        &self,
+        request: HistoricalCandleRequest<'_>,
+    ) -> Result<KiteHistoricalData, KiteHistoricalCandlesError> {
         let candles = self
             .get_historical_candle_batches(
-                instrument_token,
-                interval,
-                from,
-                to,
-                continuous,
-                supports_open_interest(instrument),
-                limit,
+                request.instrument_token,
+                request.interval,
+                request.from,
+                request.to,
+                request.continuous,
+                supports_open_interest(request.instrument),
+                request.limit,
             )
             .await?;
-        let mut data = parse_historical_candles(candles, instrument, bar_type)?;
+        let mut data = parse_historical_candles(candles, request.instrument, request.bar_type)?;
         data.bars.sort_unstable_by_key(|bar| bar.ts_event);
         data.open_interest
             .sort_unstable_by_key(|open_interest| open_interest.ts_event);

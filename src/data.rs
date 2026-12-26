@@ -17,8 +17,8 @@ use nautilus_core::datetime::datetime_to_unix_nanos;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskRef};
-use nautilus_model::data::DataType;
 use nautilus_model::data::bar::get_bar_interval_ns;
+use nautilus_model::data::{BarType, DataType};
 use nautilus_model::identifiers::{ClientId, InstrumentId, Venue};
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio_stream::StreamExt;
@@ -30,7 +30,8 @@ use crate::common::tasks::{
 };
 use crate::config::KiteDataClientConfig;
 use crate::data_types::{KITE_OPEN_INTEREST_TYPE, register_kite_custom_data};
-use crate::http::client::KiteHttpClient;
+use crate::http::client::{HistoricalCandleRequest, KiteHttpClient};
+use crate::http::models::KiteCandleInterval;
 use crate::http::parse::candle_interval;
 use crate::instruments::{
     KiteInstrumentStore, exact_instrument_filter, instrument_token, load_instruments,
@@ -267,6 +268,13 @@ impl KiteDataClient {
         self.ws_client
             .set_mode(KiteWebSocketMode::Full, vec![token])
     }
+}
+
+struct PreparedBarRequest {
+    bar_type: BarType,
+    instrument: InstrumentAny,
+    token: u32,
+    interval: KiteCandleInterval,
 }
 
 fn unix_nanos_to_india_datetime(timestamp: UnixNanos) -> DateTime {
@@ -527,15 +535,14 @@ impl DataClient for KiteDataClient {
             .iter()
             .map(|bar_type| {
                 let instrument_id = bar_type.instrument_id();
-                let instrument = self
-                    .instruments
-                    .get(&instrument_id)
-                    .map(|entry| entry.instrument.clone())
-                    .ok_or_else(|| CorrectnessError::PredicateViolation {
-                        message: format!("unknown Kite instrument {instrument_id}"),
-                    })?;
-                candle_interval(*bar_type, &instrument)?;
-                Ok((*bar_type, instrument))
+                let entry = self.loaded_instrument(instrument_id)?;
+                let interval = candle_interval(*bar_type, &entry.instrument)?;
+                Ok(PreparedBarRequest {
+                    bar_type: *bar_type,
+                    instrument: entry.instrument.clone(),
+                    token: entry.token,
+                    interval,
+                })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let start = request
@@ -572,17 +579,27 @@ impl DataClient for KiteDataClient {
 
         self.tasks.spawn(async move {
             let mut failures = Vec::new();
-            for (bar_type, instrument) in requests {
+            for req in requests {
+                let bar_type = req.bar_type;
                 // Nautilus requests candle closing times; Kite queries opening times.
-                let interval = get_bar_interval_ns(&bar_type);
+                let interval_ns = get_bar_interval_ns(&bar_type);
                 let start = unix_nanos_to_india_datetime(
-                    start_ns.checked_sub(interval).unwrap_or_default(),
+                    start_ns.checked_sub(interval_ns).unwrap_or_default(),
                 );
                 let end = unix_nanos_to_india_datetime(
-                    end_ns.checked_sub(interval).unwrap_or_default(),
+                    end_ns.checked_sub(interval_ns).unwrap_or_default(),
                 );
                 match http_client
-                    .get_historical_candles(&instrument, bar_type, start, end, false, limit)
+                    .fetch_historical_candles(HistoricalCandleRequest {
+                        instrument: &req.instrument,
+                        instrument_token: req.token,
+                        bar_type,
+                        interval: req.interval,
+                        from: start,
+                        to: end,
+                        continuous: false,
+                        limit,
+                    })
                     .await
                 {
                     Ok(mut data) => {
