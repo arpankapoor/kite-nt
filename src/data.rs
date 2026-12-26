@@ -579,7 +579,10 @@ impl DataClient for KiteDataClient {
         let limit = request.limit;
         let single_series = requests.len() == 1;
 
-        self.tasks.command.spawn(async move {
+        let tasks = self.tasks.command.spawner()?;
+        let cancelled = tasks.cancellation_token();
+
+        tasks.spawn(async move {
             let mut failures = Vec::new();
             for req in requests {
                 let bar_type = req.bar_type;
@@ -591,8 +594,13 @@ impl DataClient for KiteDataClient {
                 let end = unix_nanos_to_india_datetime(
                     end_ns.checked_sub(interval_ns).unwrap_or_default(),
                 );
-                match http_client
-                    .fetch_historical_candles(HistoricalCandleRequest {
+                let result = tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => {
+                        failures.push(format!("{bar_type}: cancelled"));
+                        break;
+                    }
+                    result = http_client.fetch_historical_candles(HistoricalCandleRequest {
                         instrument: &req.instrument,
                         instrument_token: req.token,
                         bar_type,
@@ -601,9 +609,9 @@ impl DataClient for KiteDataClient {
                         to: end,
                         continuous: false,
                         limit,
-                    })
-                    .await
-                {
+                    }) => result,
+                };
+                match result {
                     Ok(mut data) => {
                         data.bars.retain(|bar| (start_ns..=end_ns).contains(&bar.ts_init));
                         let response = DataResponse::Bars(BarsResponse::new(
