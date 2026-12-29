@@ -12,7 +12,7 @@ use nautilus_network::http::{
     HttpClient, HttpClientError, HttpMethod, HttpRedirectPolicy, HttpResponse,
 };
 use nautilus_network::ratelimiter::quota::Quota;
-use nautilus_network::retry::{RetryManager, create_http_retry_manager};
+use nautilus_network::retry::{RetryError, RetryManager, create_http_retry_manager};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -316,10 +316,17 @@ impl KiteHttpClient {
     ///
     /// [instrument list]: https://kite.trade/docs/connect/v3/market-data-and-instruments/#retrieving-full-instrument-list
     pub async fn get_instruments_csv(&self) -> Result<KiteInstrumentCsv, KiteHttpError> {
-        let response = self
-            .get_raw(INSTRUMENTS_PATH, None, DEFAULT_RATE_LIMIT_KEY)
-            .await?;
-        Ok(KiteInstrumentCsv::new(response.body))
+        let request = KiteHttpRequest {
+            method: HttpMethod::GET,
+            path: INSTRUMENTS_PATH,
+            params: None,
+            body: None,
+            rate_limit_key: DEFAULT_RATE_LIMIT_KEY,
+        };
+        self.send_with_retry(&request, |response| {
+            Ok(KiteInstrumentCsv::new(response.body))
+        })
+        .await
     }
 
     /// Returns Kite [full market quotes] keyed by `EXCHANGE:tradingsymbol`.
@@ -596,34 +603,19 @@ impl KiteHttpClient {
         Ok(batches.into_iter().rev().flatten().collect())
     }
 
-    async fn get_raw(
-        &self,
-        path: &str,
-        params: Option<&HashMap<String, Vec<String>>>,
-        rate_limit_key: &'static str,
-    ) -> Result<HttpResponse, KiteHttpError> {
-        let request = KiteHttpRequest {
-            method: HttpMethod::GET,
-            path,
-            params,
-            body: None,
-            rate_limit_key,
-        };
-        self.send_with_retry(&request).await
-    }
-
-    async fn send_with_retry(
+    /// Retry read-only requests, including Kite errors returned in an HTTP 200 envelope.
+    async fn send_with_retry<T>(
         &self,
         request: &KiteHttpRequest<'_>,
-    ) -> Result<HttpResponse, KiteHttpError> {
+        decode_response: impl Fn(HttpResponse) -> Result<T, KiteResponseError> + Sync,
+    ) -> Result<T, KiteHttpError> {
         self.inner
             .retry_manager
             .invocation(
                 READ_OPERATION_NAME,
                 || async {
-                    self.send_authenticated_request(request)
-                        .await
-                        .map_err(KiteHttpError::from)
+                    let response = self.send_authenticated_request(request).await?;
+                    Ok(decode_response(response)?)
                 },
                 should_retry_read,
                 KiteHttpError::Retry,
@@ -641,8 +633,14 @@ impl KiteHttpClient {
     where
         T: DeserializeOwned,
     {
-        let response = self.get_raw(path, params, rate_limit_key).await?;
-        Ok(decode(response)?)
+        let request = KiteHttpRequest {
+            method: HttpMethod::GET,
+            path,
+            params,
+            body: None,
+            rate_limit_key,
+        };
+        self.send_with_retry(&request, decode).await
     }
 
     async fn send_form_request<T, F>(
@@ -671,29 +669,14 @@ impl KiteHttpClient {
         B: Serialize + ?Sized,
     {
         let body = serde_json::to_vec(body)?;
-        self.send_retryable_request(method, path, Some(KiteHttpRequestBody::Json(&body)))
-            .await
-    }
-
-    async fn send_retryable_request<T>(
-        &self,
-        method: HttpMethod,
-        path: &str,
-        body: Option<KiteHttpRequestBody<'_>>,
-    ) -> Result<T, KiteHttpError>
-    where
-        T: DeserializeOwned,
-    {
         let request = KiteHttpRequest {
             method,
             path,
             params: None,
-            body,
+            body: Some(KiteHttpRequestBody::Json(&body)),
             rate_limit_key: DEFAULT_RATE_LIMIT_KEY,
         };
-        let response = self.send_with_retry(&request).await?;
-
-        Ok(decode(response)?)
+        self.send_with_retry(&request, decode).await
     }
 
     async fn send_command_request<T>(
@@ -839,8 +822,13 @@ fn historical_batches(
     })
 }
 
+/// Retry transient failures without repeating invalid requests or expired sessions.
 fn should_retry_read(error: &KiteHttpError) -> bool {
     match error {
+        KiteHttpError::Transport(
+            HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_),
+        )
+        | KiteHttpError::Retry(RetryError::OperationTimeout { .. }) => true,
         KiteHttpError::Api(api) => {
             api.error_type == KiteException::Network || is_retryable_http_status(api.status)
         }
@@ -855,9 +843,35 @@ const fn is_retryable_http_status(status: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use jiff::civil::DateTime;
+    use std::collections::HashMap;
 
-    use crate::http::client::historical_batches;
+    use jiff::civil::DateTime;
+    use nautilus_network::http::{HttpClientError, HttpResponse, HttpStatus};
+
+    use crate::http::client::{historical_batches, should_retry_read};
+    use crate::http::error::KiteHttpError;
+    use crate::http::response::decode;
+
+    #[test]
+    fn retries_transient_read_errors_but_not_expired_sessions() {
+        let reset = HttpClientError::TransportError("connection reset".to_owned());
+        assert!(should_retry_read(&reset.into()));
+        let timeout = HttpClientError::TimeoutError("timed out".to_owned());
+        assert!(should_retry_read(&timeout.into()));
+
+        for (error_type, retry) in [("NetworkException", true), ("TokenException", false)] {
+            let response = HttpResponse {
+                status: HttpStatus::try_from(200).unwrap(),
+                headers: HashMap::new(),
+                body: format!(
+                    r#"{{"status":"error","message":"failure","error_type":"{error_type}"}}"#
+                )
+                .into(),
+            };
+            let error = KiteHttpError::from(decode::<()>(response).unwrap_err());
+            assert_eq!(should_retry_read(&error), retry);
+        }
+    }
 
     #[test]
     fn splits_historical_requests_at_the_interval_limit() {
