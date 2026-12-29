@@ -23,9 +23,9 @@ hooks = [
 ]
 
 [[repos]]
-repo = "https://github.com/ComPWA/taplo-pre-commit"
-rev = "v0.9.3"
-hooks = [{ id = "taplo-format" }]
+repo = "https://github.com/tombi-toml/tombi-pre-commit"
+rev = "v1.12.10"
+hooks = [{ id = "tombi-format", exclude = '\.lock$' }, { id = "tombi-lint" }]
 
 [[repos]]
 repo = "https://github.com/crate-ci/typos"
@@ -46,26 +46,28 @@ hooks = [{ id = "shellcheck" }]
 repo = "https://github.com/scop/pre-commit-shfmt"
 rev = "v3.15.0-1"
 hooks = [
-  { id = "shfmt", args = [
-    "-i",
-    "2",
-    "-ci",
-    "-sr",
-    "-ln",
-    "bash",
-    "-w",
-  ] },
+  {
+    id = "shfmt",
+    args = [
+      "-i",
+      "2",
+      "-ci",
+      "-sr",
+      "-ln",
+      "bash",
+      "-w",
+    ]
+  },
 ]
 
 [[repos]]
 repo = "https://github.com/FeryET/pre-commit-rust"
 rev = "v1.2.1"
-hooks = [{ id = "fmt" }, { id = "clippy" }, { id = "test" }]
-
-[[repos]]
-repo = "https://github.com/DevinR528/cargo-sort"
-rev = "v2.1.5"
-hooks = [{ id = "cargo-sort", args = ["--grouped", "--no-format"] }]
+hooks = [
+  { id = "fmt", entry = "cargo +nightly fmt" },
+  { id = "clippy" },
+  { id = "test" },
+]
 
 [[repos]]
 repo = "https://github.com/bnjbvr/cargo-machete"
